@@ -33,7 +33,7 @@ On the very next wake-up cycle, the OilFox connected to Wi-Fi, queried `8.8.8.8`
 
 ## 3. Reverse-Engineering the Hardware & Pinouts
 
-To make ESPHome cooperate with the `nRF51822` power supervisor and drive the analog ultrasonic front-end, we traced the PCB and decompiled the stock ELF binary (`176.RTC.elf`) in **Ghidra**.
+To make ESPHome cooperate with the `nRF51822` power supervisor and drive the analog ultrasonic front-end, we traced the PCB and decompiled the stock ELF binary (`176.RTC.elf`) 
 
 ### System Architecture & Wiring Diagram
 
@@ -144,7 +144,7 @@ The `ESP8266` dutifully wrote `0x05` ("measurement complete") to the `PCF85063A`
 
 ## 5. Oscilloscope Breakthrough: Why Polling Missed Every Echo
 
-Even with the `ESP8266` running smoothly, our first ultrasonic driver returned **`Echos = 0`** on every single sweep. We hooked an **oscilloscope** up to `GPIO15` (burst drive) and `GPIO14` (comparator output) while cross-checking the Ghidra disassembly of `measure_burst_and_echo()`—and immediately uncovered two issues:
+Even with the `ESP8266` running smoothly, our first ultrasonic driver returned **`Echos = 0`** on every single sweep. We hooked an **oscilloscope** up to `GPIO15` (burst drive) and `GPIO14` (comparator output) and uncovered two issues:
 
 1. **Broken Outer Lead on the Original 40 kHz Piezo Transducer:** Mechanical stress during disassembly had snapped the red outer lead right off the potted rim of the original 16 mm 40 kHz piezo capsule, leaving an open circuit across the ~16 Ω secondary winding of the step-up transformer. By carefully scraping back a tiny patch of potting compound along the inner wall of the aluminum cup, re-attaching the outer contact to the aluminum housing, and sealing it back up with oil-resistant adhesive, the original transducer was restored to full working order.
 2. **Microsecond Needle Pulses on `GPIO14`:** Once the repaired original transducer was connected, the oscilloscope immediately showed why our C++ `while` loop had been blind:
