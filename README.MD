@@ -65,7 +65,7 @@ sudo python3 oilfox_ota_server.py --extract-only
    ```yaml
    wifi_ssid: "YOUR_WIFI_SSID"
    wifi_password: "YOUR_WIFI_PASSWORD"
-   mqtt_broker: "192.168.1.5"
+   mqtt_broker: "YOUR_MQTT_BROKER_IP"
    mqtt_user: "YOUR_MQTT_USER"
    mqtt_password: "YOUR_MQTT_PASSWORD"
 

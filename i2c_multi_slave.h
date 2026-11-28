@@ -201,6 +201,26 @@ void oilfox_emu_flush_logs() {
                        (ev->addr == 0x48) ? "LM75A-Temp" : "PCF85063A-RTC";
     ESP_LOGI("i2c_emu", "[0x%02X %-13s] %s (%u Bytes): %s",
              ev->addr, name, ev->is_read ? "READ ->" : "WRITE <-", ev->len, hex_buf);
+
+    // Klartext-Analyse der wichtigsten OilFox-Zustandswechsel:
+    if (!ev->is_read && ev->addr == 0x51 && ev->len >= 2) {
+      uint8_t reg = ev->data[0];
+      uint8_t val = ev->data[1];
+      if (reg == 0x03 && val == 0x02) {
+        ESP_LOGI("i2c_emu", "  >>> RTC-Status 0x02: OilFox meldet 'WACH / BEREIT'");
+      } else if (reg == 0x03 && val == 0x05) {
+        ESP_LOGW("i2c_emu", "  >>> RTC-Status 0x05: OilFox meldet 'FERTIG' -> nRF51822 schaltet ab (24h Lockout!)");
+      } else if (reg == 0x0B && ev->len >= 5) {
+        ESP_LOGI("i2c_emu", "  >>> RTC-Alarm programmiert auf: Tag %02X, %02X:%02X:%02X (BCD)",
+                 ev->data[4], ev->data[3], ev->data[2], ev->data[1]);
+      }
+    } else if (!ev->is_read && ev->addr == 0x38 && ev->len >= 1) {
+      bool us_power = (reg_led_bar & 0x80) != 0;
+      ESP_LOGI("i2c_emu", "  >>> IO-Expander: Ultraschall-Power=%s | LED-Maske=0x%02X",
+               us_power ? "AN" : "AUS", reg_led_bar & 0x7F);
+    }
+
     ring_tail = (ring_tail + 1) & 31;
   }
 }
+
