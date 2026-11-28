@@ -1,6 +1,7 @@
 substitutions:
   device_name: oilfox
   friendly_name: "OilFox Heizöltank"
+  oilfox_serial_number: "OF7090000001"
 
   # Standardwerte beim allerersten Start (danach im Browser / HA änderbar & im Flash gespeichert):
   default_tank_height_cm: "142.0"
@@ -558,26 +559,27 @@ script:
             if (pct >= 70.0f) id(led_p4_bar4).turn_on(); else id(led_p4_bar4).turn_off();
             if (pct >= 90.0f) id(led_p5_bar5).turn_on(); else id(led_p5_bar5).turn_off();
             id(led_p6_alert).turn_off();
-
             if (id(cloud_upload_enabled).state) {
               std::array<uint8_t, 6> mac{};
               WiFi.macAddress(mac.data());
               std::array<char, 20> hwid{};
-              snprintf(hwid.data(), hwid.size(), "%X:%X:%X:%X:%X:%X",
+              snprintf(hwid.data(), hwid.size(), "%02X:%02X:%02X:%02X:%02X:%02X",
                        mac.at(0), mac.at(1), mac.at(2), mac.at(3), mac.at(4), mac.at(5));
-              int batt_mv = isnan(id(battery_raw).state) ? 3000 : (int)roundf(id(battery_raw).state * 1000.0f);
 
-              std::string payload = "{\"hwid\":\"";
-              payload += hwid.data();
-              payload += "\",\"token\":\"";
+              // Original-Mitschnitt sendet den 10-Bit-ADC-Rohwert (ca. 660-720) bzw. mV
+              int batt_adc = isnan(id(battery_raw).state) ? 680 : (int)roundf((id(battery_raw).state / 5.8f) * 1024.0f);
+
+              std::string payload = "{\"token\":\"";
               payload += id(cfg_oilfox_token).state;
-              payload += "\",\"swVersion\":\"${oilfox_sw_version}\",\"value\":";
+              payload += "\",\"hwid\":\"";
+              payload += hwid.data();
+              payload += "\",\"value\":";
               payload += std::to_string((double)dist);
               payload += ",\"battery\":";
-              payload += std::to_string(batt_mv);
-              payload += ",\"temperature\":";
+              payload += std::to_string(batt_adc);
+              payload += ",\"version\":\"${oilfox_sw_version}\",\"temperature\":";
               payload += std::to_string((double)temp);
-              payload += ",\"measurements\":[";
+              payload += ",\"serialNumber\":\"${oilfox_serial_number}\",\"measurements\":[";
               for (int r = 0; r < 5; r++) {
                 if (r > 0) payload += ",";
                 payload += "[";
@@ -594,6 +596,7 @@ script:
               ESP_LOGI("oilfox", "Sende Cloud-Upload an %s...", id(cfg_oilfox_url).state.c_str());
               id(oilfox_http).post(id(cfg_oilfox_url).state.c_str(), payload, {{"Content-Type", "application/json"}});
             }
+
           } else {
             ESP_LOGW("oilfox", "Kein gültiges Ultraschall-Echo empfangen!");
             id(led_p6_alert).turn_on();
