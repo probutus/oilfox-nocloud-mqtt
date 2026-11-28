@@ -1,4 +1,12 @@
 #!/usr/bin/env python3
+"""
+OilFox Gen 1 (OF709) Local OTA Takeover & Telemetry Extractor
+Fängt Firmware-Update-Anfragen (metering.prod.oilfox.io) ab, speichert die
+ausgelesenen Gerätedaten (serialNumber, token, hwid) automatisch in einer
+secrets.yaml-Vorlage und liefert optional die kompilierte ESPHome-Binary aus.
+"""
+
+import argparse
 import hashlib
 import http.server
 import json
@@ -6,124 +14,211 @@ import os
 import socketserver
 import ssl
 import subprocess
+import sys
+import threading
+from urllib.parse import parse_qs, urlparse
 
-FIRMWARE_PATH = os.path.expanduser(
-    "/home/tux/oilfox/esphome_project/.esphome/build/oilfox/.pioenvs/oilfox/firmware.bin"
+DEFAULT_FIRMWARE = os.path.join(
+    "esphome_project", ".esphome", "build", "oilfox", ".pioenvs", "oilfox", "firmware.bin"
 )
-CERT_FILE = os.path.expanduser("/home/tux/oilfox/ota_cert.pem")
-KEY_FILE = os.path.expanduser("/home/tux/oilfox/ota_key.pem")
+DEFAULT_SECRETS_PATH = os.path.join("esphome_project", "secrets.yaml")
+CERT_FILE = "/tmp/oilfox_ota_cert.pem"
+KEY_FILE = "/tmp/oilfox_ota_key.pem"
 
 
 def ensure_self_signed_cert():
-    if not (os.path.exists(CERT_FILE) and os.path.exists(KEY_FILE)):
-        print("[*] Erzeuge selbstsigniertes SSL-Zertifikat für HTTPS (Port 443)...")
+    if os.path.exists(CERT_FILE) and os.path.exists(KEY_FILE):
+        return True
+    try:
         subprocess.run(
             [
                 "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-                "-keyout", KEY_FILE, "-out", CERT_FILE, "-days", "30",
-                "-subj", "/CN=metering.prod.oilfox.io",
+                "-keyout", KEY_FILE, "-out", CERT_FILE, "-days", "365",
+                "-subj", "/CN=metering.prod.oilfox.io"
             ],
             check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
+        return True
+    except Exception as exc:
+        print(f"[!] Hinweis: Konnte kein SSL-Zertifikat für Port 443 erzeugen ({exc}). Nutze nur HTTP Port 80.")
+        return False
 
 
-def get_firmware_bytes_and_md5():
-    with open(FIRMWARE_PATH, "rb") as f:
-        data = f.read()
-    md5_hex = hashlib.md5(data).hexdigest()
-    return data, md5_hex
-
-
-class OilFoxOTAHandler(http.server.BaseHTTPRequestHandler):
-    def log_message(self, fmt, *args):
-        print(f"[{self.client_address[0]}] {self.command} {self.path} -> {fmt % args}")
-
-    def send_json(self, payload: dict, status: int = 200):
-        body = json.dumps(payload).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def send_firmware(self):
-        data, md5_hex = get_firmware_bytes_and_md5()
-        print(f"[!] Liefere ESPHome-Firmware aus ({len(data)} Bytes, MD5={md5_hex})...")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/octet-stream")
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("x-MD5", md5_hex)
-        self.end_headers()
-        self.wfile.write(data)
-        print("[✓] Firmware vollständig übertragen! Der OilFox startet jetzt neu...")
-
-    def do_GET(self):
-        # 1. Der eigentliche Firmware-Download (.bin)
-        if self.path.endswith(".bin") or "/download/" in self.path:
-            self.send_firmware()
-            return
-
-        # 2. Versions-Abfrage: GET /v1/firmware/get-latest-version?hwid=...&v=176.OF_PROD
-        host = self.headers.get("Host", "metering.prod.oilfox.io")
-        fw_url = f"http://{host}/download/oilfox_hybrid.bin"
-        print(f"[*] Versionsabfrage beantwortet -> verweise auf {fw_url}")
-        self.send_json({
-            "version": "999.OF_PROD",
-            "firmwareurl": fw_url,
-        })
-
-    def do_POST(self):
-        length = int(self.headers.get("Content-Length", 0))
-        raw_body = self.rfile.read(length).decode("utf-8", errors="replace") if length else ""
-        print(f"[+] Eingehender POST ({self.path}): {raw_body}")
-
-        host = self.headers.get("Host", "metering.prod.oilfox.io")
-        proto = "https" if isinstance(self.connection, ssl.SSLSocket) else "http"
-        fw_url = f"{proto}://{host}/firmware/oilfox_hybrid.bin"
-
-        # Antwort an die Original-Firmware: Messung quittieren + OTA-Update anstoßen!
-        self.send_json({
-            "status": "OK",
-            "version": 999,
-            "firmwareVersion": "999.OF_PROD",
-            "firmwareUrl": fw_url,
-            "updateAvailable": True,
-            "interval": 1440,
-            "nextMeasurement": 1440,
-        })
+def save_extracted_secrets(
+    secrets_path: str,
+    serial_number: str = "OF7090000000",
+    token: str = "00000000-0000-0000-0000-000000000000",
+    hwid: str = "00:00:00:00:00:00",
+):
+    os.makedirs(os.path.dirname(os.path.abspath(secrets_path)), exist_ok=True)
+    content = (
+        "# Automatisch aus dem OilFox-Originaltraffic extrahierte Gerätedaten\n"
+        "# Bitte WLAN- und MQTT-Zugangsdaten vor dem Kompilieren anpassen:\n"
+        'wifi_ssid: "BITTE_WLAN_SSID_EINTRAGEN"\n'
+        'wifi_password: "BITTE_WLAN_PASSWORT_EINTRAGEN"\n'
+        'mqtt_broker: "192.168.1.5"\n'
+        'mqtt_user: "BITTE_MQTT_USER_EINTRAGEN"\n'
+        'mqtt_password: "BITTE_MQTT_PASSWORT_EINTRAGEN"\n\n'
+        "# Extrahierte OilFox-Cloud-Identität:\n"
+        f'oilfox_serial: "{serial_number}"\n'
+        f'oilfox_token: "{token}"\n'
+        f'oilfox_hwid: "{hwid}"\n'
+    )
+    with open(secrets_path, "w", encoding="utf-8") as f:
+        f.write(content)
+    print(
+        f"[✓] Gerätedaten in '{secrets_path}' gespeichert "
+        f"(Serial={serial_number}, HWID={hwid}, Token={token})"
+    )
 
 
 class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
     allow_reuse_address = True
 
 
-if __name__ == "__main__":
-    if not os.path.exists(FIRMWARE_PATH):
-        raise FileNotFoundError(f"Firmware nicht gefunden: {FIRMWARE_PATH}")
+def make_handler(
+    firmware_bytes: bytes | None,
+    firmware_md5: str | None,
+    secrets_path: str,
+    extract_only: bool,
+):
+    class OilFoxOTAHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            print(f"[{self.client_address[0]}] {self.command} {self.path} -> {fmt % args}")
 
-    _, md5_hex = get_firmware_bytes_and_md5()
-    print(f"[*] Bereit mit Firmware: {FIRMWARE_PATH}")
-    print(f"[*] Größe: {os.path.getsize(FIRMWARE_PATH)} Bytes | MD5: {md5_hex}")
+        def do_POST(self):
+            content_length = int(self.headers.get("Content-Length", 0))
+            raw_body = self.rfile.read(content_length).decode("utf-8", errors="replace")
+            print(f"[+] Eingehender POST ({self.path}): {raw_body}")
 
-    # Port 80 (HTTP) starten
-    http_server = ThreadingHTTPServer(("0.0.0.0", 80), OilFoxOTAHandler)
-    print("[*] HTTP-OTA-Server lauscht auf Port 80...")
+            if "/v1/meter" in self.path:
+                try:
+                    data = json.loads(raw_body)
+                    serial = data.get("serialNumber", "OF7090000000")
+                    token = data.get("token", "00000000-0000-0000-0000-000000000000")
+                    hwid = data.get("hwid", "00:00:00:00:00:00")
+                    save_extracted_secrets(secrets_path, serial_number=serial, token=token, hwid=hwid)
+                except Exception as exc:
+                    print(f"[!] JSON-Parsing-Hinweis: {exc}")
 
-    # Optional Port 443 (HTTPS) parallel starten, falls Original-Firmware HTTPS nutzt
+            resp = b'{"status":"OK"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+        def do_GET(self):
+            parsed = urlparse(self.path)
+            query = parse_qs(parsed.query)
+
+            if "get-latest-version" in parsed.path:
+                if "hwid" in query and not os.path.exists(secrets_path):
+                    save_extracted_secrets(secrets_path, serial_number=query["hwid"][0])
+
+                if extract_only:
+                    current_ver = query.get("v", ["176.OF_PROD"])[0]
+                    payload = json.dumps({"version": current_ver}).encode("utf-8")
+                    print(f"[*] --extract-only aktiv -> melde kein Update ({current_ver}), OilFox schläft sicher wieder ein.")
+                else:
+                    download_url = "http://oilfox.io"
+                    payload = json.dumps({
+                        "version": "999.OF_ESPHOME",
+                        "url": download_url,
+                        "md5": firmware_md5,
+                    }).encode("utf-8")
+                    print(f"[*] Versionsabfrage beantwortet -> verweise auf {download_url}")
+
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            elif parsed.path.endswith(".bin") and not extract_only and firmware_bytes is not None:
+                print(
+                    f"[!] Liefere ESPHome-Firmware aus "
+                    f"({len(firmware_bytes)} Bytes, MD5={firmware_md5})..."
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(firmware_bytes)))
+                self.end_headers()
+                self.wfile.write(firmware_bytes)
+                print("[✓] Firmware vollständig übertragen! Der OilFox startet jetzt neu...")
+
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+    return OilFoxOTAHandler
+
+
+def main():
+    parser = argparse.ArgumentParser(description="OilFox Gen 1 Local HTTP/HTTPS OTA Server")
+    parser.add_argument(
+        "--firmware",
+        default=DEFAULT_FIRMWARE,
+        help=f"Pfad zur kompilierten ESPHome firmware.bin (Standard: {DEFAULT_FIRMWARE})",
+    )
+    parser.add_argument(
+        "--secrets-out",
+        default=DEFAULT_SECRETS_PATH,
+        help=f"Zielpfad für die generierte secrets.yaml (Standard: {DEFAULT_SECRETS_PATH})",
+    )
+    parser.add_argument(
+        "--extract-only",
+        action="store_true",
+        help="Nur Gerätedaten in secrets.yaml speichern, noch kein Firmware-Update ausliefern",
+    )
+    parser.add_argument("--http-port", type=int, default=80, help="HTTP-Port (Standard: 80)")
+    parser.add_argument("--https-port", type=int, default=443, help="HTTPS-Port (Standard: 443)")
+    args = parser.parse_args()
+
+    fw_bytes = None
+    fw_md5 = None
+
+    if args.extract_only:
+        print("[*] Modus: --extract-only (es wird noch keine Firmware geflasht)")
+    else:
+        if not os.path.isfile(args.firmware):
+            print(f"[X] Fehler: Firmware-Datei nicht gefunden: {args.firmware}")
+            print("    Tipp: Starte zuerst mit '--extract-only' oder kompiliere mit 'esphome compile oilfox_hybrid.yaml'.")
+            sys.exit(1)
+        with open(args.firmware, "rb") as f:
+            fw_bytes = f.read()
+        fw_md5 = hashlib.md5(fw_bytes).hexdigest()
+        print(f"[*] Bereit mit Firmware: {os.path.abspath(args.firmware)}")
+        print(f"[*] Größe: {len(fw_bytes)} Bytes | MD5: {fw_md5}")
+
+    print(f"[*] Extrahierte Gerätedaten werden gespeichert in: {os.path.abspath(args.secrets_out)}")
+
+    handler = make_handler(fw_bytes, fw_md5, args.secrets_out, args.extract_only)
+
+    http_server_inst = ThreadingHTTPServer(("0.0.0.0", args.http_port), handler)
+    threading.Thread(target=http_server_inst.serve_forever, daemon=True).start()
+    print(f"[*] HTTP-OTA-Server lauscht auf Port {args.http_port}...")
+
+    if ensure_self_signed_cert():
+        try:
+            https_server_inst = ThreadingHTTPServer(("0.0.0.0", args.https_port), handler)
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(certfile=CERT_FILE, keyfile=KEY_FILE)
+            https_server_inst.socket = ctx.wrap_socket(https_server_inst.socket, server_side=True)
+            threading.Thread(target=https_server_inst.serve_forever, daemon=True).start()
+            print(f"[*] HTTPS-OTA-Server lauscht zusätzlich auf Port {args.https_port}...")
+        except Exception as exc:
+            print(f"[!] HTTPS-Port {args.https_port} konnte nicht gestartet werden ({exc}).")
+
     try:
-        ensure_self_signed_cert()
-        https_server = ThreadingHTTPServer(("0.0.0.0", 443), OilFoxOTAHandler)
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        ctx.load_cert_chain(certfile=CERT_FILE, keyfile=KEY_FILE)
-        https_server.socket = ctx.wrap_socket(https_server.socket, server_side=True)
-        import threading
-        threading.Thread(target=https_server.serve_forever, daemon=True).start()
-        print("[*] HTTPS-OTA-Server lauscht zusätzlich auf Port 443...")
-    except Exception as e:
-        print(f"[!] Hinweis: Port 443 konnte nicht gebunden werden ({e}), HTTP (Port 80) läuft.")
-
-    try:
-        http_server.serve_forever()
+        threading.Event().wait()
     except KeyboardInterrupt:
         print("\n[*] Server beendet.")
+
+
+if __name__ == "__main__":
+    main()
 
