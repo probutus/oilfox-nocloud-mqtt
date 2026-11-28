@@ -2,18 +2,23 @@
 
 This project replaces the proprietary cloud-dependent firmware of the **OilFox Gen 1 (`OF709`)** ultrasonic heating oil level gauge with a fully local **ESPHome firmware** featuring MQTT integration, Home Assistant auto-discovery, a local web interface, and an optional (toggleable) cloud upload.
 
+This is work in progress and not finished. So please use this software with caution. I will not be responsible when you brick your oilfox
+In Architecture.MD you can read the story and the discoveries along the creation of the esphome firmware for oilfoX
+
 > ⚠️ **CRITICAL WARNING – BRICK RISK (24-Hour Hardware Lockout):**
 > The OilFox uses a dual-MCU architecture consisting of a **Nordic `nRF51822`** (power supervisor & push-button controller) and an **`ESP8266` (`ESP-12F`)**.
 > As soon as the `ESP8266` writes status byte `0x05` (*measurement complete*) to the RTC (`PCF85063A`) and pulls `GPIO13` `LOW`, the `nRF51822` cuts power to the ESP8266 and **locks out the external physical push-button for the programmed 24 hours (`1440 min`)**!
 >
 > * If a misconfigured firmware (e.g., wrong Wi-Fi/MQTT credentials or an aggressive deep-sleep trigger) puts the ESP8266 to sleep prematurely, the device **cannot be woken up via the button** and can only be recovered by opening the enclosure and flashing the `ESP-12F` directly over UART / a pogo-pin jig.
 > * **Before flashing for the first time**, make sure a retained `ON` flag for the **`Wach bleiben (OTA-Modus)`** (*Stay Awake*) switch is set on your MQTT broker (see Step 3 below)!
-
+> Please note as the UART is connected to the nRF chip the debug uart is disabled to not disturb the communication. You can use the mqtt debug output of esphome instead.
+> Please be extra careful that the basic credentials WIFI_SSID, WIFI_Password and especially mqtt broker address are set properly to avoid lockout
+> If you want to tinker and play without risk you can use a wemos D1 mini which runs this firmware properly without risking your oilfox where you can check the behaviour of the system (of course you wont see any measurement but you can ensure that the device is reachable and recoverable)
 ---
 
 ## 1. How the OTA Takeover Works (`oilfox_ota_server.py`)
 
-The stock firmware (`176.OF_PROD`) checks for and downloads firmware updates over unencrypted HTTP from `http://oilfox.io` and resolves the domain using the hardcoded Google DNS server **`8.8.8.8`**.
+The stock firmware (`176.OF_PROD`) checks for and downloads firmware updates over unencrypted HTTP from `http://metering.prod.oilfox.io/v1/firmware/get-latest-version` and resolves the domain using the hardcoded Google DNS server **`8.8.8.8`**.
 
 `oilfox_ota_server.py` intercepts this update mechanism on your local network:
 1. **Router DNS Redirection (DNAT):** Outbound DNS queries (`UDP/TCP port 53`) destined for `8.8.8.8` are redirected to a local DNS server (`dnsmasq`).
@@ -35,7 +40,7 @@ Create a `secrets.yaml` file inside `esphome_project/` (excluded from Git via `.
 ```yaml
 wifi_ssid: "YOUR_WIFI_SSID"
 wifi_password: "YOUR_WIFI_PASSWORD"
-mqtt_broker: "192.168.1.5"
+mqtt_broker: "YOUR_MQTT_BROKER_IP_ADDRESS"
 mqtt_user: "YOUR_MQTT_USER"
 mqtt_password: "YOUR_MQTT_PASSWORD"
 ```
@@ -52,12 +57,13 @@ The compiled binary will be generated at:
 ```text
 .esphome/build/oilfox/.pioenvs/oilfox/firmware.bin
 ```
+Please adapt the FIRMWARE_PATH in oilfox_ota_server.py that it points to the correct file
 
 ### Step 3: Prepare the MQTT Stay-Awake Flag (`Retained`)
 To prevent the OilFox from immediately entering deep sleep after its first boot, publish a retained `ON` message to your MQTT broker beforehand (replace `<mac_suffix>` with the last 6 hex characters of your ESP8266's MAC address, or toggle the switch immediately after connection in Home Assistant):
 
 ```bash
-mosquitto_pub -h 192.168.1.5 -u YOUR_MQTT_USER -P YOUR_MQTT_PASSWORD \
+mosquitto_pub -h YOUR_MQTT_SERVER_IP_ADDRESS -u YOUR_MQTT_USER -P YOUR_MQTT_PASSWORD \
   -t "oilfox-<mac_suffix>/switch/wach_bleiben__ota-modus_/command" -m "ON" -r
 ```
 *(Note: By default, `stay_awake` also initializes with `restore_mode: ALWAYS_ON` until explicitly switched `OFF` via MQTT or the web UI.)*

@@ -8,7 +8,7 @@ substitutions:
   default_tank_volume_l: "10250.0"
   default_sleep_interval_min: "1440"
   default_mqtt_broker: ""
-  default_oilfox_meter_url: "http://oilfox.io"
+  default_oilfox_meter_url: "http://metering.prod.oilfox.io/v1/meter"
   default_oilfox_token: "00000000-0000-0000-0000-000000000000"
   oilfox_sw_version: "176.OF_PROD"
   oilfox_useragent: "ESP8266HTTPClient"
