@@ -128,7 +128,7 @@ esp8266:
   restore_from_flash: true
 
 logger:
-  baud_rate: 115200
+  baud_rate: 0
   level: DEBUG
   logs:
     mqtt: INFO
