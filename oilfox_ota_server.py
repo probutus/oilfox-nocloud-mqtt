@@ -19,7 +19,7 @@ import threading
 from urllib.parse import parse_qs, urlparse
 
 DEFAULT_FIRMWARE = os.path.join(
-    "esphome_project", ".esphome", "build", "oilfox", ".pioenvs", "oilfox", "firmware.bin"
+    ".esphome", "build", "oilfox", ".pioenvs", "oilfox", "firmware.bin"
 )
 DEFAULT_SECRETS_PATH = os.path.join("esphome_project", "secrets.yaml")
 CERT_FILE = "/tmp/oilfox_ota_cert.pem"

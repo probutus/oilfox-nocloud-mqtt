@@ -142,7 +142,7 @@ The `ESP8266` dutifully wrote `0x05` ("measurement complete") to the `PCF85063A`
 
 ---
 
-## 5. Oscilloscope & Ghidra Breakthrough: Why Polling Missed Every Echo
+## 5. Oscilloscope Breakthrough: Why Polling Missed Every Echo
 
 Even with the `ESP8266` running smoothly, our first ultrasonic driver returned **`Echos = 0`** on every single sweep. We hooked an **oscilloscope** up to `GPIO15` (burst drive) and `GPIO14` (comparator output) while cross-checking the Ghidra disassembly of `measure_burst_and_echo()`—and immediately uncovered two issues:
 
@@ -153,7 +153,7 @@ Even with the `ESP8266` running smoothly, our first ultrasonic driver returned *
    * Worse yet, our original C++ loop wrapped the sweep in `noInterrupts()` and polled `GPI & (1 << 14)`—missing the sub-microsecond transitions completely.
 
 ### The Fix: Cycle-Accurate `CCOUNT` Hardware Interrupts
-Matching the exact behavior we verified on the oscilloscope and in Ghidra:
+Matching the exact behavior we verified on the oscilloscope:
 * We removed `noInterrupts()` and attached a hardware **`FALLING`-edge interrupt** (`attachInterrupt(digitalPinToInterrupt(14), echo_isr, FALLING)`).
 * Inside the ISR, we read the ESP8266's 80 MHz CPU cycle counter directly via inline assembly (`rsr %0, ccount`, where `80 ticks = 1.0 µs`).
 * After firing the 40 kHz burst on `GPIO15` (`1, 2, 3, 4, 8, 16, 32` pulses), the firmware waits out the exact transducer ringing/blinding window (`2,000 µs` to `10,000 µs`) **before** arming the `FALLING` interrupt—filtering out 100% of ring-down noise and capturing the true oil surface echo with sub-millimeter precision.
