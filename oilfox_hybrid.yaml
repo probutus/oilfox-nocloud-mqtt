@@ -21,19 +21,7 @@ esphome:
     - oilfox_isr.h
 
   on_boot:
-    # 5-Minuten-Timer für den Fall, dass KEIN MQTT-Broker erreicht wurde:
-    - priority: -100
-      then:
-        - delay: 5min
-        - if:
-            condition:
-              and:
-                - not:
-                    - mqtt.connected:
-                - switch.is_off: stay_awake
-            then:
-              - script.execute: shutdown_sequence
-
+    # MQTT-Broker / User / Pass aus den gespeicherten Text-Sensoren übernehmen
     - priority: 900
       then:
         - lambda: |-
@@ -46,6 +34,8 @@ esphome:
             if (!id(cfg_mqtt_pass).state.empty()) {
               id(mqtt_client).set_password(id(cfg_mqtt_pass).state.c_str());
             }
+
+    # Pins vorbereiten + nRF-Status prüfen + RTC-Alarm löschen
     - priority: 800
       then:
         - lambda: |-
@@ -61,7 +51,7 @@ esphome:
             if (err41 == esphome::i2c::ERROR_OK) {
               ESP_LOGI("oilfox", "nRF51822 (0x41) Boot-Modus: 0x%02X", nrf_mode);
               if (nrf_mode != 0xF7 && nrf_mode != 0x00) {
-                id(stay_awake).turn_on();
+                  id(stay_awake).turn_on();
               }
             }
             std::array<uint8_t, 2> rtc_clear_alarm = {0x01, 0x00};
@@ -69,17 +59,34 @@ esphome:
             std::array<uint8_t, 2> rtc_ready = {0x03, 0x02};
             id(i2c_bus).write(0x51, rtc_ready.data(), 2);
             id(led_p0_status).turn_on();
-    # Notfall-Batterieschutz: Falls WLAN/MQTT ausfällt UND kein Hotspot-Setup aktiv ist, nach 5 Min. schlafen
+  
+    # Fall 1: WLAN da, aber kein MQTT + stay_awake aus → nach 5 Minuten schlafen
     - priority: -100
       then:
         - delay: 5min
         - if:
             condition:
               and:
+                - wifi.connected:
+                - not:
+                    - mqtt.connected:
                 - switch.is_off: stay_awake
-                - mqtt.connected:
             then:
               - script.execute: shutdown_sequence
+  
+    # Fall 2: MQTT verbunden + stay_awake aus → relativ schnell schlafen
+    # (zusätzlicher Fallback, falls der Messzyklus nicht ausgelöst wird)
+    - priority: -100
+      then:
+        - delay: 30s
+        - if:
+            condition:
+              and:
+                - mqtt.connected:
+                - switch.is_off: stay_awake
+            then:
+              - script.execute: shutdown_sequence
+  
   on_loop:
     then:
       - lambda: |-
@@ -140,6 +147,8 @@ uart:
   rx_pin: GPIO3
   baud_rate: 115200
 wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
   fast_connect: true
   ap:
     ssid: "OilFox-Setup"
@@ -161,9 +170,9 @@ ota:
 
 mqtt:
   id: mqtt_client
-  broker: "BITTE_EINTRAGEN"
-  username: ""
-  password: ""
+  broker: !secret mqtt_broker
+  username: !secret mqtt_user
+  password: !secret mqtt_password
   discovery: true
   birth_message:
     topic: ${device_name}/status
@@ -387,7 +396,7 @@ switch:
     id: stay_awake
     name: "Wach bleiben (OTA-Modus)"
     optimistic: true
-    restore_mode: ALWAYS_ON
+    restore_mode: RESTORE_DEFAULT_ON
 
   - platform: template
     id: cloud_upload_enabled
