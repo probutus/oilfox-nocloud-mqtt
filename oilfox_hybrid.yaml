@@ -7,8 +7,7 @@ substitutions:
   default_sensor_offset_cm: "7.0"
   default_tank_volume_l: "10250.0"
   default_sleep_interval_min: "1440"
-  default_mqtt_broker: ""
-  default_oilfox_meter_url: "http://metering.prod.oilfox.io/v1/meter"
+  default_oilfox_meter_url: "http://oilfox.io"
   default_oilfox_token: "00000000-0000-0000-0000-000000000000"
   oilfox_sw_version: "176.OF_PROD"
   oilfox_useragent: "ESP8266HTTPClient"
@@ -19,23 +18,8 @@ esphome:
   name_add_mac_suffix: true
   includes:
     - oilfox_isr.h
-
   on_boot:
-    # MQTT-Broker / User / Pass aus den gespeicherten Text-Sensoren übernehmen
-    - priority: 900
-      then:
-        - lambda: |-
-            if (!id(cfg_mqtt_broker).state.empty()) {
-              id(mqtt_client).set_broker_address(id(cfg_mqtt_broker).state.c_str());
-            }
-            if (!id(cfg_mqtt_user).state.empty()) {
-              id(mqtt_client).set_username(id(cfg_mqtt_user).state.c_str());
-            }
-            if (!id(cfg_mqtt_pass).state.empty()) {
-              id(mqtt_client).set_password(id(cfg_mqtt_pass).state.c_str());
-            }
-
-    # Pins vorbereiten + nRF-Status prüfen + RTC-Alarm löschen
+    # 1. Pins vorbereiten + nRF51822-Status prüfen + RTC-Alarm löschen
     - priority: 800
       then:
         - lambda: |-
@@ -51,7 +35,7 @@ esphome:
             if (err41 == esphome::i2c::ERROR_OK) {
               ESP_LOGI("oilfox", "nRF51822 (0x41) Boot-Modus: 0x%02X", nrf_mode);
               if (nrf_mode != 0xF7 && nrf_mode != 0x00) {
-                  id(stay_awake).turn_on();
+                id(stay_awake).turn_on();
               }
             }
             std::array<uint8_t, 2> rtc_clear_alarm = {0x01, 0x00};
@@ -59,23 +43,21 @@ esphome:
             std::array<uint8_t, 2> rtc_ready = {0x03, 0x02};
             id(i2c_bus).write(0x51, rtc_ready.data(), 2);
             id(led_p0_status).turn_on();
-  
-    # Fall 1: WLAN da, aber kein MQTT + stay_awake aus → nach 5 Minuten schlafen
+
+    # 2. Fall 1 & 2: Kein WLAN (AP-Setup) oder WLAN da, aber kein MQTT -> nach 5 Min. schlafen (wenn stay_awake aus)
     - priority: -100
       then:
         - delay: 5min
         - if:
             condition:
               and:
-                - wifi.connected:
                 - not:
                     - mqtt.connected:
                 - switch.is_off: stay_awake
             then:
               - script.execute: shutdown_sequence
-  
-    # Fall 2: MQTT verbunden + stay_awake aus → relativ schnell schlafen
-    # (zusätzlicher Fallback, falls der Messzyklus nicht ausgelöst wird)
+
+    # 3. Fall 3: MQTT verbunden + stay_awake aus -> Fallback-Shutdown nach 30s (falls Messzyklus nicht lief)
     - priority: -100
       then:
         - delay: 30s
@@ -86,45 +68,75 @@ esphome:
                 - switch.is_off: stay_awake
             then:
               - script.execute: shutdown_sequence
-  
+
   on_loop:
     then:
       - lambda: |-
           static std::string cmd_buf;
+          static std::string app_ssid;
+          static std::string app_pass;
+
           while (id(nrf_uart).available()) {
             uint8_t c;
             id(nrf_uart).read_byte(&c);
             if (c == '\r' || c == '\n') {
               if (!cmd_buf.empty()) {
+                ESP_LOGI("nrf_uart", "nRF51822 CMD: %s", cmd_buf.c_str());
+
                 if (cmd_buf == ".PING") {
-                  ESP_LOGI("oilfox_app", "App sendet PING");
                   id(nrf_uart).write_str("PONG#OK#\r\n");
+
                 } else if (cmd_buf == ".SWVERSION") {
-                  ESP_LOGI("oilfox_app", "App fragt SW Version an");
                   id(nrf_uart).write_str("${oilfox_sw_version}#OK#\r\n");
+
                 } else if (cmd_buf == ".HWID") {
-                  ESP_LOGI("oilfox_app", "App fragt hwid an");
                   std::array<uint8_t, 6> mac{};
                   WiFi.macAddress(mac.data());
                   std::array<char, 24> hwid{};
                   snprintf(hwid.data(), hwid.size(), "%02X%02X%02X%02X%02X%02X#OK#\r\n",
                            mac.at(0), mac.at(1), mac.at(2), mac.at(3), mac.at(4), mac.at(5));
                   id(nrf_uart).write_str(hwid.data());
+
                 } else if (cmd_buf == ".BATT") {
-                  ESP_LOGI("oilfox_app", "App fragt Batteriestand an");
                   id(battery_raw).update();
                   int mv = isnan(id(battery_raw).state) ? 3000 : (int)(id(battery_raw).state * 1000.0f);
                   std::array<char, 24> resp{};
                   snprintf(resp.data(), resp.size(), "%d#OK#\r\n", mv);
                   id(nrf_uart).write_str(resp.data());
-                } else if (cmd_buf == ".METER" || cmd_buf == ".SEND") {
-                  ESP_LOGI("oilfox_app", "App frag Messung an");
+
+                } else if (cmd_buf == ".WIFI_APLIST") {
+                  int n = WiFi.scanNetworks();
+                  std::string list;
+                  for (int i = 0; i < n && i < 10; i++) {
+                    if (i > 0) list += "|";
+                    list += WiFi.SSID(i).c_str();
+                    list += ";";
+                    list += std::to_string(WiFi.RSSI(i));
+                    list += ";";
+                    list += (WiFi.encryptionType(i) == ENC_TYPE_NONE) ? "OPEN" : "WPA2";
+                  }
+                  WiFi.scanDelete();
+                  if (list.empty()) list = "OilFox-Setup;-50;WPA2";
+                  list += "#OK#\r\n";
+                  id(nrf_uart).write_str(list.c_str());
+
+                } else if (cmd_buf == ".WIFI_SSID") {
+                  std::string resp = std::string(WiFi.SSID().c_str()) + "#OK#\r\n";
+                  id(nrf_uart).write_str(resp.c_str());
+
+                } else if (cmd_buf.rfind(".WIFI_SSID=", 0) == 0) {
+                  app_ssid = cmd_buf.substr(11);
+                  ESP_LOGI("oilfox_app", "App setzt WLAN SSID: %s", app_ssid.c_str());
                   id(nrf_uart).write_str("OK#OK#\r\n");
-                  id(run_measurement_cycle).execute();
-                } else if (cmd_buf == ".SHUTDOWN") {
-                  ESP_LOGI("oilfox_app", "App sendet shutdown");
+
+                } else if (cmd_buf.rfind(".WIFI_PASS=", 0) == 0) {
+                  app_pass = cmd_buf.substr(11);
+                  ESP_LOGI("oilfox_app", "App setzt WLAN Passwort -> speichere im Flash");
+                  if (!app_ssid.empty()) {
+                    esphome::wifi::global_wifi_component->save_wifi_sta(app_ssid, app_pass);
+                  }
                   id(nrf_uart).write_str("OK#OK#\r\n");
-                  id(shutdown_sequence).execute();
+
                 } else if (cmd_buf.rfind(".TOKEN_SET=", 0) == 0) {
                   std::string tok = cmd_buf.substr(11);
                   ESP_LOGI("oilfox_app", "App setzt Cloud-Token: %s", tok.c_str());
@@ -132,6 +144,7 @@ esphome:
                   call.set_value(tok);
                   call.perform();
                   id(nrf_uart).write_str("OK#OK#\r\n");
+
                 } else if (cmd_buf.rfind(".METER_URL=", 0) == 0) {
                   std::string url = cmd_buf.substr(11);
                   ESP_LOGI("oilfox_app", "App setzt Meter-URL: %s", url.c_str());
@@ -139,20 +152,26 @@ esphome:
                   call.set_value(url);
                   call.perform();
                   id(nrf_uart).write_str("OK#OK#\r\n");
+
+                } else if (cmd_buf == ".METER" || cmd_buf == ".SEND") {
+                  id(nrf_uart).write_str("OK#OK#\r\n");
+                  id(run_measurement_cycle).execute();
+
+                } else if (cmd_buf == ".SHUTDOWN") {
+                  id(nrf_uart).write_str("OK#OK#\r\n");
+                  id(shutdown_sequence).execute();
+
                 } else {
                   id(nrf_uart).write_str("OK#OK#\r\n");
                 }
-
                 cmd_buf.clear();
               }
-            } else if (cmd_buf.size() < 96) {
+            } else if (cmd_buf.size() < 128) {
               cmd_buf.push_back((char)c);
             }
           }
-
 esp8266:
   board: esp12e
-  # Speichert alle über das Web-Interface geänderten Parameter dauerhaft im Flash!
   restore_from_flash: true
 
 logger:
@@ -167,19 +186,17 @@ uart:
   tx_pin: GPIO1
   rx_pin: GPIO3
   baud_rate: 115200
+
 wifi:
   ssid: !secret wifi_ssid
   password: !secret wifi_password
-  fast_connect: true
   ap:
     ssid: "OilFox-Setup"
     password: "oilfoxsetup"
     ap_timeout: 15s
 
-# Öffnet automatisch die Konfigurationsseite beim Verbinden mit dem Hotspot "OilFox-Setup"
 captive_portal:
 
-# Schlanke lokale Konfigurations-Weboberfläche (http://192.168.4.1 im Hotspot bzw. Geräte-IP im WLAN)
 web_server:
   port: 80
   version: 2
@@ -191,9 +208,10 @@ ota:
 
 mqtt:
   id: mqtt_client
-  broker: !secret mqtt_broker
-  username: !secret mqtt_user
-  password: !secret mqtt_password
+  broker: "192.168.1.5"
+  username: ""
+  password: ""
+  enable_on_boot: false
   discovery: true
   birth_message:
     topic: ${device_name}/status
@@ -205,8 +223,6 @@ mqtt:
     then:
       - delay: 2s
       - script.execute: run_measurement_cycle
-      - output.turn_off: ultrasonic_power
-      - delay: 2s
 
 http_request:
   id: oilfox_http
@@ -251,7 +267,7 @@ output:
   - platform: gpio
     id: ultrasonic_power
     pin: { pcf8574: led_bar_expander, number: 7, mode: OUTPUT, inverted: true }
-# Alle Konfigurationsparameter direkt im Browser (192.168.4.1) & in Home Assistant änderbar:
+
 number:
   - platform: template
     id: cfg_tank_height_cm
@@ -308,13 +324,13 @@ text:
     id: cfg_mqtt_broker
     name: "Konfig: MQTT Broker"
     mode: text
-    initial_value: "192.168.1.5"
+    initial_value: ""
     optimistic: true
     restore_value: true
     on_value:
       then:
-        - lambda: |-
-            id(mqtt_client).set_broker_address(x.c_str());
+        - script.execute: apply_mqtt_config
+
   - platform: template
     id: cfg_mqtt_user
     name: "Konfig: MQTT Benutzer"
@@ -324,8 +340,7 @@ text:
     restore_value: true
     on_value:
       then:
-        - lambda: |-
-            id(mqtt_client).set_username(x.c_str());
+        - script.execute: apply_mqtt_config
 
   - platform: template
     id: cfg_mqtt_pass
@@ -336,8 +351,8 @@ text:
     restore_value: true
     on_value:
       then:
-        - lambda: |-
-            id(mqtt_client).set_password(x.c_str());
+        - script.execute: apply_mqtt_config
+
   - platform: template
     id: cfg_oilfox_url
     name: "Konfig: OilFox Cloud URL"
@@ -433,7 +448,6 @@ script:
       - component.update: tank_temp
       - component.update: battery_raw
       - lambda: |-
-
           float temp = isnan(id(tank_temp).state) ? 20.0f : id(tank_temp).state;
           float speed_cm_us = (331.3f + 0.606f * temp) / 10000.0f;
 
@@ -494,7 +508,9 @@ script:
 
               if (oilfox_echo_detected) {
                 raw_triggers++;
-                uint32_t tof_ticks = oilfox_echo_ccount - start_ccount;
+                uint32_t raw_ticks = oilfox_echo_ccount - start_ccount;
+                uint32_t burst_half_ticks = (uint32_t)st.pulses * 12U * 80U;
+                uint32_t tof_ticks = (raw_ticks > burst_half_ticks) ? (raw_ticks - burst_half_ticks) : 0U;
                 float tof_us = tof_ticks / 80.0f;
                 float dist_cm = (tof_us * speed_cm_us) / 2.0f;
                 if (dist_cm >= 15.0f && dist_cm <= 350.0f) {
@@ -595,56 +611,80 @@ script:
   - id: shutdown_sequence
     mode: single
     then:
-      - lambda: |-
-          int interval_min = (int)roundf(id(cfg_sleep_interval_min).state);
-          ESP_LOGI("oilfox", "Programmiere PCF85063A RTC-Alarm für %d Minuten...", interval_min);
-          id(led_p0_status).turn_off();
-          id(led_p1_bar1).turn_off();
-          id(led_p2_bar2).turn_off();
-          id(led_p3_bar3).turn_off();
-          id(led_p4_bar4).turn_off();
-          id(led_p5_bar5).turn_off();
-          id(led_p6_alert).turn_off();
-          id(ultrasonic_power).turn_off();
+      - if:
+          condition:
+            switch.is_on: stay_awake
+          then:
+            - logger.log:
+                level: INFO
+                tag: "oilfox"
+                format: "Shutdown abgebrochen: 'Wach bleiben (OTA-Modus)' ist aktiv!"
+          else:
+            - lambda: |-
+                int interval_min = (int)roundf(id(cfg_sleep_interval_min).state);
+                ESP_LOGI("oilfox", "Programmiere PCF85063A RTC-Alarm für %d Minuten...", interval_min);
+                id(led_p0_status).turn_off();
+                id(led_p1_bar1).turn_off();
+                id(led_p2_bar2).turn_off();
+                id(led_p3_bar3).turn_off();
+                id(led_p4_bar4).turn_off();
+                id(led_p5_bar5).turn_off();
+                id(led_p6_alert).turn_off();
+                id(ultrasonic_power).turn_off();
 
-          uint8_t reg_start = 0x04;
-          std::array<uint8_t, 4> now_bcd = {0x00, 0x00, 0x12, 0x01};
-          if (id(i2c_bus).write(0x51, &reg_start, 1, false) == esphome::i2c::ERROR_OK) {
-            id(i2c_bus).read(0x51, now_bcd.data(), 4);
-          }
+                uint8_t reg_start = 0x04;
+                std::array<uint8_t, 4> now_bcd = {0x00, 0x00, 0x12, 0x01};
+                if (id(i2c_bus).write(0x51, &reg_start, 1, false) == esphome::i2c::ERROR_OK) {
+                  id(i2c_bus).read(0x51, now_bcd.data(), 4);
+                }
 
-          auto bcd2dec = [](uint8_t b) -> int { return ((b >> 4) & 0x07) * 10 + (b & 0x0F); };
-          auto dec2bcd = [](int d) -> uint8_t { return (uint8_t)(((d / 10) << 4) | (d % 10)); };
+                auto bcd2dec = [](uint8_t b) -> int { return ((b >> 4) & 0x07) * 10 + (b & 0x0F); };
+                auto dec2bcd = [](int d) -> uint8_t { return (uint8_t)(((d / 10) << 4) | (d % 10)); };
 
-          int sec  = bcd2dec(now_bcd.at(0));
-          int min  = bcd2dec(now_bcd.at(1));
-          int hour = bcd2dec(now_bcd.at(2));
-          int day  = bcd2dec(now_bcd.at(3));
+                int sec  = bcd2dec(now_bcd.at(0));
+                int min  = bcd2dec(now_bcd.at(1));
+                int hour = bcd2dec(now_bcd.at(2));
+                int day  = bcd2dec(now_bcd.at(3));
 
-          int total_min = min + interval_min;
-          min = total_min % 60;
-          int total_hr = hour + (total_min / 60);
-          hour = total_hr % 24;
-          day = ((day - 1 + (total_hr / 24)) % 28) + 1;
+                int total_min = min + interval_min;
+                min = total_min % 60;
+                int total_hr = hour + (total_min / 60);
+                hour = total_hr % 24;
+                day = ((day - 1 + (total_hr / 24)) % 28) + 1;
 
-          std::array<uint8_t, 5> alarm_cmd = {
-            0x0B,
-            (uint8_t)(dec2bcd(sec) & 0x7F),
-            (uint8_t)(dec2bcd(min) & 0x7F),
-            (uint8_t)(dec2bcd(hour) & 0x7F),
-            (uint8_t)(dec2bcd(day) & 0x7F)
-          };
-          id(i2c_bus).write(0x51, alarm_cmd.data(), 5);
+                std::array<uint8_t, 5> alarm_cmd = {
+                  0x0B,
+                  (uint8_t)(dec2bcd(sec) & 0x7F),
+                  (uint8_t)(dec2bcd(min) & 0x7F),
+                  (uint8_t)(dec2bcd(hour) & 0x7F),
+                  (uint8_t)(dec2bcd(day) & 0x7F)
+                };
+                id(i2c_bus).write(0x51, alarm_cmd.data(), 5);
 
-          std::array<uint8_t, 2> rtc_aie = {0x01, 0x80};
-          id(i2c_bus).write(0x51, rtc_aie.data(), 2);
+                std::array<uint8_t, 2> rtc_aie = {0x01, 0x80};
+                id(i2c_bus).write(0x51, rtc_aie.data(), 2);
 
-          std::array<uint8_t, 2> rtc_done = {0x03, 0x05};
-          id(i2c_bus).write(0x51, rtc_done.data(), 2);
+                std::array<uint8_t, 2> rtc_done = {0x03, 0x05};
+                id(i2c_bus).write(0x51, rtc_done.data(), 2);
 
-          digitalWrite(13, LOW);
+                digitalWrite(13, LOW);
+            - delay: 500ms
+            - deep_sleep.enter:
+                id: deep_sleep_1
+                sleep_duration: 1440min
+  - id: apply_mqtt_config
+    mode: restart
+    then:
       - delay: 500ms
-      - deep_sleep.enter:
-          id: deep_sleep_1
-          sleep_duration: 1440min
+      - lambda: |-
+          std::string broker = id(cfg_mqtt_broker).state;
+          if (!broker.empty()) {
+            ESP_LOGI("mqtt_cfg", "Setze MQTT-Broker auf %s (User: %s)",
+                     broker.c_str(), id(cfg_mqtt_user).state.c_str());
+            id(mqtt_client).disable();
+            id(mqtt_client).set_broker_address(broker.c_str());
+            id(mqtt_client).set_username(id(cfg_mqtt_user).state.c_str());
+            id(mqtt_client).set_password(id(cfg_mqtt_pass).state.c_str());
+            id(mqtt_client).enable();
+          }
 
