@@ -97,10 +97,13 @@ esphome:
             if (c == '\r' || c == '\n') {
               if (!cmd_buf.empty()) {
                 if (cmd_buf == ".PING") {
+                  ESP_LOGI("oilfox_app", "App sendet PING");
                   id(nrf_uart).write_str("PONG#OK#\r\n");
                 } else if (cmd_buf == ".SWVERSION") {
+                  ESP_LOGI("oilfox_app", "App fragt SW Version an");
                   id(nrf_uart).write_str("${oilfox_sw_version}#OK#\r\n");
                 } else if (cmd_buf == ".HWID") {
+                  ESP_LOGI("oilfox_app", "App fragt hwid an");
                   std::array<uint8_t, 6> mac{};
                   WiFi.macAddress(mac.data());
                   std::array<char, 24> hwid{};
@@ -108,20 +111,38 @@ esphome:
                            mac.at(0), mac.at(1), mac.at(2), mac.at(3), mac.at(4), mac.at(5));
                   id(nrf_uart).write_str(hwid.data());
                 } else if (cmd_buf == ".BATT") {
+                  ESP_LOGI("oilfox_app", "App fragt Batteriestand an");
                   id(battery_raw).update();
                   int mv = isnan(id(battery_raw).state) ? 3000 : (int)(id(battery_raw).state * 1000.0f);
                   std::array<char, 24> resp{};
                   snprintf(resp.data(), resp.size(), "%d#OK#\r\n", mv);
                   id(nrf_uart).write_str(resp.data());
                 } else if (cmd_buf == ".METER" || cmd_buf == ".SEND") {
+                  ESP_LOGI("oilfox_app", "App frag Messung an");
                   id(nrf_uart).write_str("OK#OK#\r\n");
                   id(run_measurement_cycle).execute();
                 } else if (cmd_buf == ".SHUTDOWN") {
+                  ESP_LOGI("oilfox_app", "App sendet shutdown");
                   id(nrf_uart).write_str("OK#OK#\r\n");
                   id(shutdown_sequence).execute();
+                } else if (cmd_buf.rfind(".TOKEN_SET=", 0) == 0) {
+                  std::string tok = cmd_buf.substr(11);
+                  ESP_LOGI("oilfox_app", "App setzt Cloud-Token: %s", tok.c_str());
+                  auto call = id(cfg_oilfox_token).make_call();
+                  call.set_value(tok);
+                  call.perform();
+                  id(nrf_uart).write_str("OK#OK#\r\n");
+                } else if (cmd_buf.rfind(".METER_URL=", 0) == 0) {
+                  std::string url = cmd_buf.substr(11);
+                  ESP_LOGI("oilfox_app", "App setzt Meter-URL: %s", url.c_str());
+                  auto call = id(cfg_oilfox_url).make_call();
+                  call.set_value(url);
+                  call.perform();
+                  id(nrf_uart).write_str("OK#OK#\r\n");
                 } else {
                   id(nrf_uart).write_str("OK#OK#\r\n");
                 }
+
                 cmd_buf.clear();
               }
             } else if (cmd_buf.size() < 96) {
