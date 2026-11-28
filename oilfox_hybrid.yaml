@@ -1,15 +1,16 @@
 substitutions:
   device_name: oilfox
   friendly_name: "OilFox Heizöltank"
-  oilfox_serial_number: "OF7090000001"
 
   # Standardwerte beim allerersten Start (danach im Browser / HA änderbar & im Flash gespeichert):
   default_tank_height_cm: "142.0"
   default_sensor_offset_cm: "7.0"
   default_tank_volume_l: "10250.0"
   default_sleep_interval_min: "1440"
-  default_oilfox_meter_url: "http://oilfox.io"
-  default_oilfox_token: "00000000-0000-0000-0000-000000000000"
+  default_oilfox_meter_url: "http://metering.prod.oilfox.io/v1/meter"
+  default_oilfox_token: !secret oilfox_token
+  oilfox_serial_number: !secret oilfox_serial
+  oilfox_factory_hwid: !secret oilfox_hwid
   oilfox_sw_version: "176.OF_PROD"
   oilfox_useragent: "ESP8266HTTPClient"
 
@@ -76,6 +77,7 @@ esphome:
           static std::string cmd_buf;
           static std::string app_ssid;
           static std::string app_pass;
+          static bool app_pass_received = false;
 
           while (id(nrf_uart).available()) {
             uint8_t c;
@@ -91,13 +93,12 @@ esphome:
                   id(nrf_uart).write_str("${oilfox_sw_version}#OK#\r\n");
 
                 } else if (cmd_buf == ".HWID") {
-                  std::array<uint8_t, 6> mac{};
-                  WiFi.macAddress(mac.data());
-                  std::array<char, 24> hwid{};
-                  snprintf(hwid.data(), hwid.size(), "%02X%02X%02X%02X%02X%02X#OK#\r\n",
-                           mac.at(0), mac.at(1), mac.at(2), mac.at(3), mac.at(4), mac.at(5));
-                  id(nrf_uart).write_str(hwid.data());
-
+                  std::string hwid_clean;
+                  for (char ch : std::string("${oilfox_factory_hwid}")) {
+                    if (ch != ':') hwid_clean.push_back(ch);
+                  }
+                  hwid_clean += "#OK#\r\n";
+                  id(nrf_uart).write_str(hwid_clean.c_str());
                 } else if (cmd_buf == ".BATT") {
                   id(battery_raw).update();
                   int mv = isnan(id(battery_raw).state) ? 3000 : (int)(id(battery_raw).state * 1000.0f);
@@ -128,12 +129,18 @@ esphome:
                 } else if (cmd_buf.rfind(".WIFI_SSID=", 0) == 0) {
                   app_ssid = cmd_buf.substr(11);
                   ESP_LOGI("oilfox_app", "App setzt WLAN SSID: %s", app_ssid.c_str());
+                  if (app_pass_received && !app_ssid.empty()) {
+                    ESP_LOGI("oilfox_app", "Speichere WLAN (SSID + Passwort) im Flash...");
+                    esphome::wifi::global_wifi_component->save_wifi_sta(app_ssid, app_pass);
+                  }
                   id(nrf_uart).write_str("OK#OK#\r\n");
 
                 } else if (cmd_buf.rfind(".WIFI_PASS=", 0) == 0) {
                   app_pass = cmd_buf.substr(11);
-                  ESP_LOGI("oilfox_app", "App setzt WLAN Passwort -> speichere im Flash");
+                  app_pass_received = true;
+                  ESP_LOGI("oilfox_app", "App setzt WLAN Passwort");
                   if (!app_ssid.empty()) {
+                    ESP_LOGI("oilfox_app", "Speichere WLAN (SSID + Passwort) im Flash...");
                     esphome::wifi::global_wifi_component->save_wifi_sta(app_ssid, app_pass);
                   }
                   id(nrf_uart).write_str("OK#OK#\r\n");
@@ -560,20 +567,11 @@ script:
             if (pct >= 90.0f) id(led_p5_bar5).turn_on(); else id(led_p5_bar5).turn_off();
             id(led_p6_alert).turn_off();
             if (id(cloud_upload_enabled).state) {
-              std::array<uint8_t, 6> mac{};
-              WiFi.macAddress(mac.data());
-              std::array<char, 20> hwid{};
-              snprintf(hwid.data(), hwid.size(), "%02X:%02X:%02X:%02X:%02X:%02X",
-                       mac.at(0), mac.at(1), mac.at(2), mac.at(3), mac.at(4), mac.at(5));
-
-              // Original-Mitschnitt sendet den 10-Bit-ADC-Rohwert (ca. 660-720) bzw. mV
               int batt_adc = isnan(id(battery_raw).state) ? 680 : (int)roundf((id(battery_raw).state / 5.8f) * 1024.0f);
 
               std::string payload = "{\"token\":\"";
               payload += id(cfg_oilfox_token).state;
-              payload += "\",\"hwid\":\"";
-              payload += hwid.data();
-              payload += "\",\"value\":";
+              payload += "\",\"hwid\":\"${oilfox_factory_hwid}\",\"value\":";
               payload += std::to_string((double)dist);
               payload += ",\"battery\":";
               payload += std::to_string(batt_adc);

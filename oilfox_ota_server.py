@@ -3,7 +3,7 @@
 OilFox Gen 1 (OF709) Local OTA Takeover & Telemetry Extractor
 Fängt Firmware-Update-Anfragen (metering.prod.oilfox.io) ab, speichert die
 ausgelesenen Gerätedaten (serialNumber, token, hwid) automatisch in einer
-secrets.yaml-Vorlage und liefert optional die kompilierte ESPHome-Binary aus.
+secrets.yaml-Vorlage und liefert nach Validierung die ESPHome-Binary aus.
 """
 
 import argparse
@@ -11,6 +11,7 @@ import hashlib
 import http.server
 import json
 import os
+import re
 import socketserver
 import ssl
 import subprocess
@@ -19,7 +20,7 @@ import threading
 from urllib.parse import parse_qs, urlparse
 
 DEFAULT_FIRMWARE = os.path.join(
-    ".esphome", "build", "oilfox", ".pioenvs", "oilfox", "firmware.bin"
+    "esphome_project", ".esphome", "build", "oilfox", ".pioenvs", "oilfox", "firmware.bin"
 )
 DEFAULT_SECRETS_PATH = os.path.join("esphome_project", "secrets.yaml")
 CERT_FILE = "/tmp/oilfox_ota_cert.pem"
@@ -44,6 +45,58 @@ def ensure_self_signed_cert():
     except Exception as exc:
         print(f"[!] Hinweis: Konnte kein SSL-Zertifikat für Port 443 erzeugen ({exc}). Nutze nur HTTP Port 80.")
         return False
+
+
+def parse_simple_yaml(path: str) -> dict[str, str]:
+    data: dict[str, str] = {}
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or ":" not in line:
+                continue
+            key, val = line.split(":", 1)
+            val = val.strip().strip('"').strip("'")
+            data[key.strip()] = val
+    return data
+
+
+def validate_secrets_file(secrets_path: str):
+    if not os.path.isfile(secrets_path):
+        print(f"[X] SICHERHEITSABBRUCH: '{secrets_path}' wurde nicht gefunden!")
+        print("    Führe zuerst 'sudo python3 oilfox_ota_server.py --extract-only' aus, um die Gerätedaten auszulesen.")
+        sys.exit(1)
+
+    secrets = parse_simple_yaml(secrets_path)
+    errors = []
+
+    serial = secrets.get("oilfox_serial", "")
+    if not re.match(r"^OF\d{8,}$", serial) or serial == "OF7090000000":
+        errors.append(f"Ungültige oder fehlende 'oilfox_serial' ('{serial}' – erwartet z.B. 'OF7090001794')")
+
+    hwid = secrets.get("oilfox_hwid", "")
+    if not re.match(r"^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$", hwid) or hwid == "00:00:00:00:00:00":
+        errors.append(f"Ungültige oder fehlende MAC-Adresse 'oilfox_hwid' ('{hwid}' – erwartet z.B. 'A9:14:93:7F:CF:5C')")
+
+    wifi_ssid = secrets.get("wifi_ssid", "")
+    if not wifi_ssid or "BITTE_" in wifi_ssid:
+        errors.append("WLAN-SSID ('wifi_ssid') wurde in secrets.yaml noch nicht eingetragen")
+
+    wifi_pass = secrets.get("wifi_password", "")
+    if not wifi_pass or "BITTE_" in wifi_pass:
+        errors.append("WLAN-Passwort ('wifi_password') wurde in secrets.yaml noch nicht eingetragen")
+
+    mqtt_broker = secrets.get("mqtt_broker", "")
+    if not mqtt_broker or "BITTE_" in mqtt_broker:
+        errors.append("MQTT-Broker ('mqtt_broker') wurde in secrets.yaml noch nicht eingetragen")
+
+    if errors:
+        print(f"[X] SICHERHEITSABBRUCH: Ungültige Konfiguration in '{secrets_path}':")
+        for err in errors:
+            print(f"    - {err}")
+        print("    Bitte korrigiere die secrets.yaml und kompiliere die Firmware neu, bevor du flasht!")
+        sys.exit(1)
+
+    print(f"[✓] Sicherheitsprüfung bestanden: Serial={serial} | HWID={hwid} | WLAN={wifi_ssid} | MQTT={mqtt_broker}")
 
 
 def save_extracted_secrets(
@@ -72,8 +125,6 @@ def save_extracted_secrets(
         f"[✓] Gerätedaten in '{secrets_path}' gespeichert "
         f"(Serial={serial_number}, HWID={hwid}, Token={token})"
     )
-
-
 class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -87,7 +138,7 @@ def make_handler(
 ):
     class OilFoxOTAHandler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
-            print(f"[{self.client_address[0]}] {self.command} {self.path} -> {fmt % args}")
+            print(f"[{self.client_address}] {self.command} {self.path} -> {fmt % args}")
 
         def do_POST(self):
             content_length = int(self.headers.get("Content-Length", 0))
@@ -117,16 +168,16 @@ def make_handler(
 
             if "get-latest-version" in parsed.path:
                 if "hwid" in query and not os.path.exists(secrets_path):
-                    save_extracted_secrets(secrets_path, serial_number=query["hwid"][0])
+                    save_extracted_secrets(secrets_path, serial_number=query["hwid"])
 
                 if extract_only:
-                    current_ver = query.get("v", ["176.OF_PROD"])[0]
+                    current_ver = query.get("v", ["176.OF_PROD"])
                     payload = json.dumps({"version": current_ver}).encode("utf-8")
                     print(f"[*] --extract-only aktiv -> melde kein Update ({current_ver}), OilFox schläft sicher wieder ein.")
                 else:
-                    download_url = "http://oilfox.io"
+                    download_url = "http://metering.prod.oilfox.io/v1/firmware/get-latest-version"
                     payload = json.dumps({
-                        "version": "999.OF_ESPHOME",
+                        "version": "177.OF_ESPHOME",
                         "url": download_url,
                         "md5": firmware_md5,
                     }).encode("utf-8")
@@ -167,7 +218,7 @@ def main():
     parser.add_argument(
         "--secrets-out",
         default=DEFAULT_SECRETS_PATH,
-        help=f"Zielpfad für die generierte secrets.yaml (Standard: {DEFAULT_SECRETS_PATH})",
+        help=f"Zielpfad für die secrets.yaml (Standard: {DEFAULT_SECRETS_PATH})",
     )
     parser.add_argument(
         "--extract-only",
@@ -183,18 +234,19 @@ def main():
 
     if args.extract_only:
         print("[*] Modus: --extract-only (es wird noch keine Firmware geflasht)")
+        print(f"[*] Extrahierte Gerätedaten werden gespeichert in: {os.path.abspath(args.secrets_out)}")
     else:
+        validate_secrets_file(args.secrets_out)
+
         if not os.path.isfile(args.firmware):
             print(f"[X] Fehler: Firmware-Datei nicht gefunden: {args.firmware}")
-            print("    Tipp: Starte zuerst mit '--extract-only' oder kompiliere mit 'esphome compile oilfox_hybrid.yaml'.")
+            print("    Bitte kompiliere zuerst mit 'esphome compile oilfox_hybrid.yaml'.")
             sys.exit(1)
         with open(args.firmware, "rb") as f:
             fw_bytes = f.read()
         fw_md5 = hashlib.md5(fw_bytes).hexdigest()
         print(f"[*] Bereit mit Firmware: {os.path.abspath(args.firmware)}")
         print(f"[*] Größe: {len(fw_bytes)} Bytes | MD5: {fw_md5}")
-
-    print(f"[*] Extrahierte Gerätedaten werden gespeichert in: {os.path.abspath(args.secrets_out)}")
 
     handler = make_handler(fw_bytes, fw_md5, args.secrets_out, args.extract_only)
 
