@@ -77,111 +77,215 @@ esphome:
   on_loop:
     then:
       - lambda: |-
-          static std::string cmd_buf;
+          static std::string line_buf;
+          static std::string multi_chunk_buf;
           static std::string app_ssid;
           static std::string app_pass;
           static bool app_pass_received = false;
+
+          // Original uart_send() Nachbildung: sendet in 17-Byte-Chunks mit 500ms Pause + \r\n am Ende
+          auto send_nrf_response = [](const std::string &msg) {
+            ESP_LOGI("nrf_uart", "nRF51822 TX: '%s'", msg.c_str());
+            size_t pos = 0;
+            while ((msg.length() - pos) > 16) {
+              std::string chunk = msg.substr(pos, 17);
+              id(nrf_uart).write_str(chunk.c_str());
+              pos += 17;
+              uint32_t t0 = millis();
+              while ((millis() - t0) < 500) {
+                yield();
+              }
+            }
+            std::string tail = msg.substr(pos) + "\r\n";
+            id(nrf_uart).write_str(tail.c_str());
+          };
 
           while (id(nrf_uart).available()) {
             uint8_t c;
             id(nrf_uart).read_byte(&c);
             if (c == '\r' || c == '\n') {
-              if (!cmd_buf.empty()) {
-                ESP_LOGI("nrf_uart", "nRF51822 CMD: %s", cmd_buf.c_str());
+              if (!line_buf.empty()) {
+                char prefix = line_buf.at(0);
+                if (prefix == ',') {
+                  multi_chunk_buf += line_buf.substr(1);
+                  line_buf.clear();
+                  continue;
+                } else if (prefix == '.') {
+                  multi_chunk_buf += line_buf.substr(1);
+                } else {
+                  multi_chunk_buf = line_buf;
+                }
 
-                if (cmd_buf == ".PING") {
-                  id(nrf_uart).write_str("PONG#OK#\r\n");
+                std::string cmd = multi_chunk_buf;
+                multi_chunk_buf.clear();
+                line_buf.clear();
 
-                } else if (cmd_buf == ".SWVERSION") {
-                  id(nrf_uart).write_str("${oilfox_sw_version}#OK#\r\n");
+                ESP_LOGI("nrf_uart", "nRF51822 RX: '%s'", cmd.c_str());
 
-                } else if (cmd_buf == ".HWID") {
+                if (cmd == "PING") {
+                  send_nrf_response("PONG#OK#");
+
+                } else if (cmd.rfind("ECHO:", 0) == 0) {
+                  send_nrf_response(cmd.substr(5) + "#OK#");
+
+                } else if (cmd == "HWID" || cmd == "MAC") {
                   std::string hwid_clean;
                   for (char ch : std::string("${oilfox_factory_hwid}")) {
                     if (ch != ':') hwid_clean.push_back(ch);
                   }
-                  hwid_clean += "#OK#\r\n";
-                  id(nrf_uart).write_str(hwid_clean.c_str());
+                  send_nrf_response(hwid_clean + "#OK#");
 
-                } else if (cmd_buf == ".BATT") {
-                  id(battery_raw).update();
-                  int mv = isnan(id(battery_raw).state) ? 3000 : (int)(id(battery_raw).state * 1000.0f);
-                  std::array<char, 24> resp{};
-                  snprintf(resp.data(), resp.size(), "%d#OK#\r\n", mv);
-                  id(nrf_uart).write_str(resp.data());
+                } else if (cmd == "SWVERSION") {
+                  send_nrf_response("${oilfox_sw_version}#OK#");
 
-                } else if (cmd_buf == ".WIFI_APLIST") {
-                  int n = WiFi.scanNetworks();
-                  std::string list;
-                  for (int i = 0; i < n && i < 10; i++) {
-                    if (i > 0) list += "|";
-                    list += WiFi.SSID(i).c_str();
-                    list += ";";
-                    list += std::to_string(WiFi.RSSI(i));
-                    list += ";";
-                    list += (WiFi.encryptionType(i) == ENC_TYPE_NONE) ? "OPEN" : "WPA2";
-                  }
-                  WiFi.scanDelete();
-                  if (list.empty()) list = "OilFox-Setup;-50;WPA2";
-                  list += "#OK#\r\n";
-                  id(nrf_uart).write_str(list.c_str());
+                } else if (cmd == "WIFI_SSID") {
+                  send_nrf_response(std::string(WiFi.SSID().c_str()) + "#OK#");
 
-                } else if (cmd_buf == ".WIFI_SSID") {
-                  std::string resp = std::string(WiFi.SSID().c_str()) + "#OK#\r\n";
-                  id(nrf_uart).write_str(resp.c_str());
+                } else if (cmd == "IP") {
+                  send_nrf_response(std::string(WiFi.localIP().toString().c_str()) + "#OK#");
 
-                } else if (cmd_buf.rfind(".WIFI_SSID=", 0) == 0) {
-                  app_ssid = cmd_buf.substr(11);
+                } else if (cmd == "GATEWAY") {
+                  send_nrf_response(std::string(WiFi.gatewayIP().toString().c_str()) + "#OK#");
+
+                } else if (cmd == "SUBNET") {
+                  send_nrf_response(std::string(WiFi.subnetMask().toString().c_str()) + "#OK#");
+
+                } else if (cmd == "DHCP") {
+                  send_nrf_response("ON#OK#");
+
+                } else if (cmd.rfind("WIFI_SSID:", 0) == 0) {
+                  app_ssid = cmd.substr(10);
                   ESP_LOGI("oilfox_app", "App setzt WLAN SSID: %s", app_ssid.c_str());
                   if (app_pass_received && !app_ssid.empty()) {
-                    ESP_LOGI("oilfox_app", "Speichere WLAN (SSID + Passwort) im Flash...");
                     esphome::wifi::global_wifi_component->save_wifi_sta(app_ssid, app_pass);
                   }
-                  id(nrf_uart).write_str("OK#OK#\r\n");
+                  send_nrf_response("#OK#");
 
-                } else if (cmd_buf.rfind(".WIFI_PASS=", 0) == 0) {
-                  app_pass = cmd_buf.substr(11);
+                } else if (cmd.rfind("WIFI_PASS:", 0) == 0) {
+                  app_pass = cmd.substr(10);
                   app_pass_received = true;
                   ESP_LOGI("oilfox_app", "App setzt WLAN Passwort");
                   if (!app_ssid.empty()) {
-                    ESP_LOGI("oilfox_app", "Speichere WLAN (SSID + Passwort) im Flash...");
                     esphome::wifi::global_wifi_component->save_wifi_sta(app_ssid, app_pass);
                   }
-                  id(nrf_uart).write_str("OK#OK#\r\n");
+                  send_nrf_response("#OK#");
 
-                } else if (cmd_buf.rfind(".TOKEN_SET=", 0) == 0) {
-                  std::string tok = cmd_buf.substr(11);
+                } else if (cmd.rfind("TOKEN_SET:", 0) == 0) {
+                  std::string tok = cmd.substr(10);
                   ESP_LOGI("oilfox_app", "App setzt Cloud-Token: %s", tok.c_str());
                   auto call = id(cfg_oilfox_token).make_call();
                   call.set_value(tok);
                   call.perform();
-                  id(nrf_uart).write_str("OK#OK#\r\n");
+                  send_nrf_response("#OK#");
 
-                } else if (cmd_buf.rfind(".METER_URL=", 0) == 0) {
-                  std::string url = cmd_buf.substr(11);
+                } else if (cmd == "WIFI_CONNECT") {
+                  ESP_LOGI("oilfox_app", "App fordert WIFI_CONNECT an");
+                  if (WiFi.status() != WL_CONNECTED && !app_ssid.empty()) {
+                    WiFi.begin(app_ssid.c_str(), app_pass.c_str());
+                    uint32_t t0 = millis();
+                    while (WiFi.status() != WL_CONNECTED && (millis() - t0) < 8000) {
+                      delay(100);
+                      yield();
+                    }
+                  }
+                  wl_status_t st = WiFi.status();
+                  if (st == WL_CONNECTED) {
+                    send_nrf_response("#OK#");
+                  } else if (st == WL_NO_SSID_AVAIL) {
+                    send_nrf_response("#WL_NO_SSID_AVAIL#");
+                    send_nrf_response("#ERROR#");
+                  } else if (st == WL_CONNECT_FAILED) {
+                    send_nrf_response("#WL_CONNECT_FAILED#");
+                    send_nrf_response("#ERROR#");
+                  } else {
+                    send_nrf_response("#WL_DISCONNECTED#");
+                    send_nrf_response("#ERROR#");
+                  }
+
+                } else if (cmd == "WIFI_APLIST") {
+                  int n = WiFi.scanNetworks();
+                  std::string list;
+                  for (int i = 0; i < n && i < 15; i++) {
+                    String s = WiFi.SSID(i);
+                    if (s.length() > 0) {
+                      list += s.c_str();
+                      list += "##";
+                    }
+                  }
+                  WiFi.scanDelete();
+                  if (list.empty()) list = "OilFox-Setup##";
+                  list += "#OK#";
+                  send_nrf_response(list);
+
+                } else if (cmd == "TOKEN") {
+                  send_nrf_response(id(cfg_oilfox_token).state + "#OK#");
+
+                } else if (cmd.rfind("TANK_MAX:", 0) == 0) {
+                  float max_cm = atof(cmd.substr(9).c_str());
+                  if (max_cm >= 30.0f && max_cm <= 400.0f) {
+                    auto call = id(cfg_tank_height_cm).make_call();
+                    call.set_value(max_cm);
+                    call.perform();
+                  }
+                  send_nrf_response("#OK#");
+
+                } else if (cmd.rfind("UPDATE_URL:", 0) == 0) {
+                  send_nrf_response("#OK#");
+
+                } else if (cmd == "RTC") {
+                  send_nrf_response(std::to_string((unsigned long)(millis() / 1000)) + "#OK#");
+
+                } else if (cmd == "BATT") {
+                  id(battery_raw).update();
+                  int adc_raw = isnan(id(battery_raw).state) ? 680 : (int)roundf((id(battery_raw).state / 5.8f) * 1024.0f);
+                  send_nrf_response(std::to_string(adc_raw) + "#OK#");
+
+                } else if (cmd == "TEST_LONG") {
+                  send_nrf_response("LongTestReplyForTestingOfTransfer#OK#");
+
+                } else if (cmd == "UPDATE") {
+                  send_nrf_response("queryForUpdate:false#OK#");
+
+                } else if (cmd == "METER" || cmd == "SEND") {
+                  id(run_measurement_cycle).execute();
+                  send_nrf_response("#OK#");
+
+                } else if (cmd == "SHUTDOWN") {
+                  send_nrf_response("#OK#");
+                  id(shutdown_sequence).execute();
+
+                } else if (cmd.rfind("METER_URL:", 0) == 0) {
+                  std::string url = cmd.substr(10);
                   ESP_LOGI("oilfox_app", "App setzt Meter-URL: %s", url.c_str());
                   auto call = id(cfg_oilfox_url).make_call();
                   call.set_value(url);
                   call.perform();
-                  id(nrf_uart).write_str("OK#OK#\r\n");
+                  send_nrf_response("#OK#");
 
-                } else if (cmd_buf == ".METER" || cmd_buf == ".SEND") {
-                  id(nrf_uart).write_str("OK#OK#\r\n");
-                  id(run_measurement_cycle).execute();
+                } else if (cmd.rfind("u:", 0) == 0 || cmd.rfind("U:", 0) == 0) {
+                  int mins = atoi(cmd.substr(2).c_str());
+                  if (mins >= 5 && mins <= 2880) {
+                    auto call = id(cfg_sleep_interval_min).make_call();
+                    call.set_value((float)mins);
+                    call.perform();
+                  }
+                  send_nrf_response("#OK#");
 
-                } else if (cmd_buf == ".SHUTDOWN") {
-                  id(nrf_uart).write_str("OK#OK#\r\n");
-                  id(shutdown_sequence).execute();
+                } else if (cmd == "u" || cmd == "U") {
+                  int mins = (int)roundf(id(cfg_sleep_interval_min).state);
+                  send_nrf_response(std::to_string(mins) + "#OK#");
 
                 } else {
-                  id(nrf_uart).write_str("OK#OK#\r\n");
+                  ESP_LOGW("nrf_uart", "Unbekanntes Kommando (quittiere sicher mit #OK#): '%s'", cmd.c_str());
+                  send_nrf_response("#OK#");
                 }
-                cmd_buf.clear();
               }
-            } else if (cmd_buf.size() < 128) {
-              cmd_buf.push_back((char)c);
+            } else if (line_buf.size() < 256) {
+              line_buf.push_back((char)c);
             }
           }
+
+
 esp8266:
   board: esp12e
   restore_from_flash: true
