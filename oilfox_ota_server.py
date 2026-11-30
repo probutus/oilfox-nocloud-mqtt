@@ -171,15 +171,16 @@ def make_handler(
                     save_extracted_secrets(secrets_path, serial_number=query["hwid"])
 
                 if extract_only:
-                    current_ver = query.get("v", ["176.OF_PROD"])
-                    payload = json.dumps({"version": current_ver}).encode("utf-8")
-                    print(f"[*] --extract-only aktiv -> melde kein Update ({current_ver}), OilFox schläft sicher wieder ein.")
+                    payload = json.dumps({
+                        "version": 176,
+                        "firmwareurl": "http://metering.prod.oilfox.io/v1/firmware/get-latest-version",
+                    }).encode("utf-8")
+                    print("[*] --extract-only aktiv -> melde Version 176 
                 else:
                     download_url = "http://metering.prod.oilfox.io/v1/firmware/get-latest-version"
                     payload = json.dumps({
-                        "version": "177.OF_ESPHOME",
-                        "url": download_url,
-                        "md5": firmware_md5,
+                        "version": 999,
+                        "firmwareurl": download_url,
                     }).encode("utf-8")
                     print(f"[*] Versionsabfrage beantwortet -> verweise auf {download_url}")
 
