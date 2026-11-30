@@ -73,7 +73,6 @@ esphome:
                 - switch.is_off: stay_awake
             then:
               - script.execute: shutdown_sequence
-
   on_loop:
     then:
       - lambda: |-
@@ -152,7 +151,6 @@ esphome:
 
                 } else if (cmd == "DHCP") {
                   send_nrf_response("ON#OK#");
-
                 } else if (cmd.rfind("WIFI_SSID:", 0) == 0) {
                   app_ssid = cmd.substr(10);
                   ESP_LOGI("oilfox_app", "App setzt WLAN SSID: %s", app_ssid.c_str());
@@ -284,8 +282,6 @@ esphome:
               line_buf.push_back((char)c);
             }
           }
-
-
 esp8266:
   board: esp12e
   restore_from_flash: true
@@ -531,7 +527,6 @@ text:
     web_server:
       sorting_group_id: grp_network
       sorting_weight: 50
-
 sensor:
   - platform: template
     id: fill_level_pct
@@ -642,18 +637,19 @@ script:
           float temp = isnan(id(tank_temp).state) ? 20.0f : id(tank_temp).state;
           float speed_cm_us = (331.3f + 0.606f * temp) / 10000.0f;
 
-          struct PulseStep { uint8_t pulses; uint32_t blank_us; uint32_t timeout_us; };
+          // Exakte Pulsanzahl, Blanking-, Timeout- und Abklingzeiten aus perform_ultrasonic_measurement()
+          struct PulseStep { uint8_t pulses; uint32_t blank_us; uint32_t timeout_us; uint32_t settle_ms; };
           const std::array<PulseStep, 10> steps = {{
-            { 1, 2000, 10000},
-            { 2, 2000, 10000},
-            { 3, 2500, 10000},
-            { 4, 2500, 10000},
-            { 8, 3500, 10000},
-            {16, 3500, 10000},
-            {16, 4500, 10000},
-            {16, 5500, 10000},
-            {32, 7000, 20000},
-            {32, 10000, 20000}
+            { 1,  2000, 10000,  72},
+            { 2,  2000, 10000,  72},
+            { 3,  2500, 10000, 144},
+            { 4,  2500, 10000, 150},
+            { 8,  3500, 10000, 300},
+            {16,  3500, 10000, 360},
+            {16,  4500, 10000, 360},
+            {16,  5500, 10000, 360},
+            {32,  7000, 20000, 360},
+            {32, 10000, 20000, 360}
           }};
 
           static std::array<std::array<double, 12>, 5> raw_matrix{};
@@ -665,11 +661,12 @@ script:
           digitalWrite(15, LOW);
           pinMode(14, INPUT);
 
-          std::array<float, 50> samples{};
-          int valid = 0;
+          std::array<float, 5> run_results{};
+          int valid_runs = 0;
           int raw_triggers = 0;
 
           for (int run = 0; run < 5; run++) {
+            float first_hit_in_run = -1.0f;
             for (int s = 0; s < 10; s++) {
               const auto &st = steps.at(s);
               oilfox_echo_detected = false;
@@ -706,29 +703,32 @@ script:
                 float dist_cm = (tof_us * speed_cm_us) / 2.0f;
                 if (dist_cm >= 15.0f && dist_cm <= 350.0f) {
                   raw_matrix.at(run).at(s + 2) = (double)dist_cm;
-                  if (valid < 50) {
-                    samples.at(valid++) = dist_cm;
+                  if (first_hit_in_run < 0.0f) {
+                    first_hit_in_run = dist_cm;
                   }
                 }
               }
-              delay(40);
+              delay(st.settle_ms);
+            }
+            if (first_hit_in_run > 0.0f) {
+              run_results.at(valid_runs++) = first_hit_in_run;
             }
           }
 
-          ESP_LOGI("ultrasonic", "ISR-Messung: GPIO14_now=%d | RawTriggers=%d | Gueltige_Echos=%d",
-                   digitalRead(14), raw_triggers, valid);
+          ESP_LOGI("ultrasonic", "ISR-Messung: GPIO14_now=%d | RawTriggers=%d | Gueltige_Laeufe=%d/5",
+                   digitalRead(14), raw_triggers, valid_runs);
 
-          if (valid > 0) {
-            for (int i = 0; i < valid - 1; i++) {
-              for (int j = i + 1; j < valid; j++) {
-                if (samples.at(j) < samples.at(i)) {
-                  float tmp = samples.at(i);
-                  samples.at(i) = samples.at(j);
-                  samples.at(j) = tmp;
+          if (valid_runs > 0) {
+            for (int i = 0; i < valid_runs - 1; i++) {
+              for (int j = i + 1; j < valid_runs; j++) {
+                if (run_results.at(j) < run_results.at(i)) {
+                  float tmp = run_results.at(i);
+                  run_results.at(i) = run_results.at(j);
+                  run_results.at(j) = tmp;
                 }
               }
             }
-            float dist    = samples.at(valid / 2) + id(cfg_dist_trim_cm).state;
+            float dist    = run_results.at(valid_runs / 2) + id(cfg_dist_trim_cm).state;
             float h_total = id(cfg_tank_height_cm).state;
             float offset  = id(cfg_sensor_offset_cm).state;
             float max_oil = h_total - offset;
@@ -736,8 +736,8 @@ script:
             float pct     = (oil_h / max_oil) * 100.0f;
             float liters  = (pct / 100.0f) * id(cfg_tank_volume_l).state;
 
-            ESP_LOGI("oilfox", "Messung OK (%d Echos): Distanz=%.1f cm | Fuellstand=%.1f%% | Rest=%.0f L",
-                     valid, dist, pct, liters);
+            ESP_LOGI("oilfox", "Messung OK (%d/5 Laeufe): Distanz=%.1f cm | Fuellstand=%.1f%% | Rest=%.0f L",
+                     valid_runs, dist, pct, liters);
 
             id(distance_cm).publish_state(dist);
             id(fill_level_pct).publish_state(pct);
@@ -749,7 +749,6 @@ script:
             if (pct >= 70.0f) id(led_p4_bar4).turn_on(); else id(led_p4_bar4).turn_off();
             if (pct >= 90.0f) id(led_p5_bar5).turn_on(); else id(led_p5_bar5).turn_off();
             id(led_p6_alert).turn_off();
-
             if (id(cloud_upload_enabled).state) {
               int batt_adc = isnan(id(battery_raw).state) ? 680 : (int)roundf((id(battery_raw).state / 5.8f) * 1024.0f);
 
