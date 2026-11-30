@@ -14,6 +14,9 @@ substitutions:
   oilfox_sw_version: "176.OF_PROD"
   oilfox_useragent: "ESP8266HTTPClient"
 
+preferences:
+  flash_write_interval: 0s
+
 esphome:
   name: ${device_name}
   friendly_name: ${friendly_name}
@@ -46,7 +49,7 @@ esphome:
             id(i2c_bus).write(0x51, rtc_ready.data(), 2);
             id(led_p0_status).turn_on();
 
-    # 2. Fall 1 & 2: Kein WLAN (AP-Setup) oder WLAN da, aber kein MQTT -> nach 5 Min. schlafen (wenn stay_awake aus)
+    # 2. Fall 1 & 2: Kein WLAN (AP-Setup) oder kein MQTT -> nach 5 Min. schlafen (wenn stay_awake aus)
     - priority: -100
       then:
         - delay: 5min
@@ -99,6 +102,7 @@ esphome:
                   }
                   hwid_clean += "#OK#\r\n";
                   id(nrf_uart).write_str(hwid_clean.c_str());
+
                 } else if (cmd_buf == ".BATT") {
                   id(battery_raw).update();
                   int mv = isnan(id(battery_raw).state) ? 3000 : (int)(id(battery_raw).state * 1000.0f);
@@ -207,8 +211,22 @@ captive_portal:
 
 web_server:
   port: 80
-  version: 2
+  version: 3
   local: true
+  log: true
+  sorting_groups:
+    - id: grp_tank
+      name: "1. Tank & Messwerte"
+      sorting_weight: 10
+    - id: grp_control
+      name: "2. Steuerung & Wartung"
+      sorting_weight: 20
+    - id: grp_geometry
+      name: "3. Tank-Geometrie & Kalibrierung"
+      sorting_weight: 30
+    - id: grp_network
+      name: "4. MQTT & OilFox Cloud"
+      sorting_weight: 40
 
 ota:
   - platform: esphome
@@ -216,10 +234,9 @@ ota:
 
 mqtt:
   id: mqtt_client
-  broker: "192.168.1.5"
-  username: ""
-  password: ""
-  enable_on_boot: false
+  broker: !secret mqtt_broker
+  username: !secret mqtt_user
+  password: !secret mqtt_password
   discovery: true
   birth_message:
     topic: ${device_name}/status
@@ -275,109 +292,173 @@ output:
   - platform: gpio
     id: ultrasonic_power
     pin: { pcf8574: led_bar_expander, number: 7, mode: OUTPUT, inverted: true }
-
 number:
   - platform: template
     id: cfg_tank_height_cm
-    name: "Konfig: Tankhöhe (cm)"
+    name: "Tankhöhe (cm)"
+    mode: box
     min_value: 30.0
     max_value: 400.0
     step: 0.5
     initial_value: ${default_tank_height_cm}
     optimistic: true
     restore_value: true
+    web_server:
+      sorting_group_id: grp_geometry
+      sorting_weight: 10
 
   - platform: template
     id: cfg_sensor_offset_cm
-    name: "Konfig: Sensor-Offset (cm)"
+    name: "Sensor-Offset (cm)"
+    mode: box
     min_value: 0.0
     max_value: 100.0
     step: 0.5
     initial_value: ${default_sensor_offset_cm}
     optimistic: true
     restore_value: true
+    web_server:
+      sorting_group_id: grp_geometry
+      sorting_weight: 20
 
   - platform: template
     id: cfg_tank_volume_l
-    name: "Konfig: Tankvolumen (L)"
+    name: "Tankvolumen (L)"
+    mode: box
     min_value: 100.0
     max_value: 50000.0
     step: 50.0
     initial_value: ${default_tank_volume_l}
     optimistic: true
     restore_value: true
-
-  - platform: template
-    id: cfg_sleep_interval_min
-    name: "Konfig: Messintervall (Min)"
-    min_value: 5
-    max_value: 2880
-    step: 5
-    initial_value: ${default_sleep_interval_min}
-    optimistic: true
-    restore_value: true
+    web_server:
+      sorting_group_id: grp_geometry
+      sorting_weight: 30
 
   - platform: template
     id: cfg_dist_trim_cm
-    name: "Konfig: Kalibrier-Trim (cm)"
+    name: "Kalibrier-Trim (cm)"
+    mode: box
     min_value: -30.0
     max_value: 30.0
     step: 0.1
     initial_value: 0.0
     optimistic: true
     restore_value: true
+    web_server:
+      sorting_group_id: grp_geometry
+      sorting_weight: 40
+
+  - platform: template
+    id: cfg_sleep_interval_min
+    name: "Messintervall (Min)"
+    mode: box
+    min_value: 5
+    max_value: 2880
+    step: 5
+    initial_value: ${default_sleep_interval_min}
+    optimistic: true
+    restore_value: true
+    web_server:
+      sorting_group_id: grp_geometry
+      sorting_weight: 50
 
 text:
   - platform: template
     id: cfg_mqtt_broker
-    name: "Konfig: MQTT Broker"
+    name: "MQTT Broker"
     mode: text
-    initial_value: ""
+    initial_value: !secret mqtt_broker
     optimistic: true
     restore_value: true
+    web_server:
+      sorting_group_id: grp_network
+      sorting_weight: 10
     on_value:
       then:
         - script.execute: apply_mqtt_config
 
   - platform: template
     id: cfg_mqtt_user
-    name: "Konfig: MQTT Benutzer"
+    name: "MQTT Benutzer"
     mode: text
-    initial_value: ""
+    initial_value: !secret mqtt_user
     optimistic: true
     restore_value: true
+    web_server:
+      sorting_group_id: grp_network
+      sorting_weight: 20
     on_value:
       then:
         - script.execute: apply_mqtt_config
 
   - platform: template
     id: cfg_mqtt_pass
-    name: "Konfig: MQTT Passwort"
+    name: "MQTT Passwort"
     mode: password
-    initial_value: ""
+    initial_value: !secret mqtt_password
     optimistic: true
     restore_value: true
+    web_server:
+      sorting_group_id: grp_network
+      sorting_weight: 30
     on_value:
       then:
         - script.execute: apply_mqtt_config
 
   - platform: template
     id: cfg_oilfox_url
-    name: "Konfig: OilFox Cloud URL"
+    name: "OilFox Cloud URL"
     mode: text
     initial_value: ${default_oilfox_meter_url}
     optimistic: true
     restore_value: true
+    web_server:
+      sorting_group_id: grp_network
+      sorting_weight: 40
 
   - platform: template
     id: cfg_oilfox_token
-    name: "Konfig: OilFox Token"
+    name: "OilFox Token"
     mode: text
     initial_value: ${default_oilfox_token}
     optimistic: true
     restore_value: true
+    web_server:
+      sorting_group_id: grp_network
+      sorting_weight: 50
 
 sensor:
+  - platform: template
+    id: fill_level_pct
+    name: "Füllstand"
+    unit_of_measurement: "%"
+    icon: "mdi:gauge"
+    accuracy_decimals: 1
+    web_server:
+      sorting_group_id: grp_tank
+      sorting_weight: 10
+
+  - platform: template
+    id: remaining_liters
+    name: "Restmenge"
+    unit_of_measurement: "L"
+    icon: "mdi:oil"
+    accuracy_decimals: 0
+    web_server:
+      sorting_group_id: grp_tank
+      sorting_weight: 20
+
+  - platform: template
+    id: distance_cm
+    name: "Distanz"
+    unit_of_measurement: "cm"
+    icon: "mdi:arrow-expand-vertical"
+    accuracy_decimals: 1
+    web_server:
+      sorting_group_id: grp_tank
+      sorting_weight: 30
+
   - platform: template
     id: tank_temp
     name: "Temperatur"
@@ -385,6 +466,9 @@ sensor:
     device_class: temperature
     accuracy_decimals: 1
     update_interval: never
+    web_server:
+      sorting_group_id: grp_tank
+      sorting_weight: 40
     lambda: |-
       std::array<uint8_t, 2> buf = {0, 0};
       if (id(i2c_bus).read(0x48, buf.data(), 2) == esphome::i2c::ERROR_OK) {
@@ -400,40 +484,29 @@ sensor:
     unit_of_measurement: "V"
     accuracy_decimals: 2
     update_interval: never
+    web_server:
+      sorting_group_id: grp_tank
+      sorting_weight: 50
     filters:
       - multiply: 5.8
-
-  - platform: template
-    id: distance_cm
-    name: "Distanz"
-    unit_of_measurement: "cm"
-    icon: "mdi:arrow-expand-vertical"
-    accuracy_decimals: 1
-
-  - platform: template
-    id: fill_level_pct
-    name: "Füllstand"
-    unit_of_measurement: "%"
-    icon: "mdi:gauge"
-    accuracy_decimals: 1
-
-  - platform: template
-    id: remaining_liters
-    name: "Restmenge"
-    unit_of_measurement: "L"
-    icon: "mdi:oil"
-    accuracy_decimals: 0
 
 deep_sleep:
   id: deep_sleep_1
 
 button:
-  - platform: safe_mode
-    name: "Restart (Safe Mode)"
   - platform: template
     name: "Jetzt messen"
+    web_server:
+      sorting_group_id: grp_control
+      sorting_weight: 10
     on_press:
       - script.execute: run_measurement_cycle
+
+  - platform: safe_mode
+    name: "Restart (Safe Mode)"
+    web_server:
+      sorting_group_id: grp_control
+      sorting_weight: 40
 
 switch:
   - platform: template
@@ -441,12 +514,18 @@ switch:
     name: "Wach bleiben (OTA-Modus)"
     optimistic: true
     restore_mode: RESTORE_DEFAULT_ON
+    web_server:
+      sorting_group_id: grp_control
+      sorting_weight: 20
 
   - platform: template
     id: cloud_upload_enabled
     name: "Cloud-Upload (OilFox)"
     optimistic: true
     restore_mode: RESTORE_DEFAULT_OFF
+    web_server:
+      sorting_group_id: grp_control
+      sorting_weight: 30
 script:
   - id: run_measurement_cycle
     mode: single
@@ -566,6 +645,7 @@ script:
             if (pct >= 70.0f) id(led_p4_bar4).turn_on(); else id(led_p4_bar4).turn_off();
             if (pct >= 90.0f) id(led_p5_bar5).turn_on(); else id(led_p5_bar5).turn_off();
             id(led_p6_alert).turn_off();
+
             if (id(cloud_upload_enabled).state) {
               int batt_adc = isnan(id(battery_raw).state) ? 680 : (int)roundf((id(battery_raw).state / 5.8f) * 1024.0f);
 
@@ -594,7 +674,6 @@ script:
               ESP_LOGI("oilfox", "Sende Cloud-Upload an %s...", id(cfg_oilfox_url).state.c_str());
               id(oilfox_http).post(id(cfg_oilfox_url).state.c_str(), payload, {{"Content-Type", "application/json"}});
             }
-
           } else {
             ESP_LOGW("oilfox", "Kein gültiges Ultraschall-Echo empfangen!");
             id(led_p6_alert).turn_on();
@@ -673,6 +752,7 @@ script:
             - deep_sleep.enter:
                 id: deep_sleep_1
                 sleep_duration: 1440min
+
   - id: apply_mqtt_config
     mode: restart
     then:
