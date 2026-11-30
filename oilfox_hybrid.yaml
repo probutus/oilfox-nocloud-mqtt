@@ -621,7 +621,7 @@ switch:
     id: cloud_upload_enabled
     name: "Cloud-Upload (OilFox)"
     optimistic: true
-    restore_mode: RESTORE_DEFAULT_OFF
+    restore_mode: RESTORE_DEFAULT_ON
     web_server:
       sorting_group_id: grp_control
       sorting_weight: 30

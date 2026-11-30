@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
 OilFox Gen 1 (OF709) Local OTA Takeover & Telemetry Extractor
-Fängt Firmware-Update-Anfragen (metering.prod.oilfox.io) ab, speichert die
-ausgelesenen Gerätedaten (serialNumber, token, hwid) automatisch in einer
-secrets.yaml-Vorlage und liefert nach Validierung die ESPHome-Binary aus.
+Standardmodus (ohne Flags): Extrahiert sicher Gerätedaten (serialNumber, token, hwid)
+in secrets.yaml, ohne eine Firmware zu flashen.
+Nur mit '--flashnow' wird die validierte ESPHome-Firmware ausgeliefert.
 """
 
 import argparse
@@ -49,6 +49,8 @@ def ensure_self_signed_cert():
 
 def parse_simple_yaml(path: str) -> dict[str, str]:
     data: dict[str, str] = {}
+    if not os.path.isfile(path):
+        return data
     with open(path, "r", encoding="utf-8") as f:
         for line in f:
             line = line.strip()
@@ -63,7 +65,7 @@ def parse_simple_yaml(path: str) -> dict[str, str]:
 def validate_secrets_file(secrets_path: str):
     if not os.path.isfile(secrets_path):
         print(f"[X] SICHERHEITSABBRUCH: '{secrets_path}' wurde nicht gefunden!")
-        print("    Führe zuerst 'sudo python3 oilfox_ota_server.py --extract-only' aus, um die Gerätedaten auszulesen.")
+        print("    Starte das Skript zuerst ohne '--flashnow', um die Gerätedaten auszulesen.")
         sys.exit(1)
 
     secrets = parse_simple_yaml(secrets_path)
@@ -71,11 +73,11 @@ def validate_secrets_file(secrets_path: str):
 
     serial = secrets.get("oilfox_serial", "")
     if not re.match(r"^OF\d{8,}$", serial) or serial == "OF7090000000":
-        errors.append(f"Ungültige oder fehlende 'oilfox_serial' ('{serial}' – erwartet z.B. 'OF7090001794')")
+        errors.append(f"Ungültige oder fehlende 'oilfox_serial' ('{serial}' – erwartet z.B. 'OF8290107128')")
 
     hwid = secrets.get("oilfox_hwid", "")
     if not re.match(r"^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$", hwid) or hwid == "00:00:00:00:00:00":
-        errors.append(f"Ungültige oder fehlende MAC-Adresse 'oilfox_hwid' ('{hwid}' – erwartet z.B. 'A9:14:93:7F:CF:5C')")
+        errors.append(f"Ungültige oder fehlende MAC-Adresse 'oilfox_hwid' ('{hwid}' – erwartet z.B. 'DC:6E:EE:7F:CF:5C')")
 
     wifi_ssid = secrets.get("wifi_ssid", "")
     if not wifi_ssid or "BITTE_" in wifi_ssid:
@@ -93,7 +95,7 @@ def validate_secrets_file(secrets_path: str):
         print(f"[X] SICHERHEITSABBRUCH: Ungültige Konfiguration in '{secrets_path}':")
         for err in errors:
             print(f"    - {err}")
-        print("    Bitte korrigiere die secrets.yaml und kompiliere die Firmware neu, bevor du flasht!")
+        print("    Bitte korrigiere die secrets.yaml und kompiliere die Firmware neu, bevor du '--flashnow' nutzt!")
         sys.exit(1)
 
     print(f"[✓] Sicherheitsprüfung bestanden: Serial={serial} | HWID={hwid} | WLAN={wifi_ssid} | MQTT={mqtt_broker}")
@@ -106,14 +108,22 @@ def save_extracted_secrets(
     hwid: str = "00:00:00:00:00:00",
 ):
     os.makedirs(os.path.dirname(os.path.abspath(secrets_path)), exist_ok=True)
+    # Bereits vorhandene WLAN- & MQTT-Zugangsdaten erhalten, falls secrets.yaml schon existiert
+    existing = parse_simple_yaml(secrets_path)
+    wifi_ssid = existing.get("wifi_ssid") or "BITTE_WLAN_SSID_EINTRAGEN"
+    wifi_pass = existing.get("wifi_password") or "BITTE_WLAN_PASSWORT_EINTRAGEN"
+    mqtt_broker = existing.get("mqtt_broker") or "192.168.1.5"
+    mqtt_user = existing.get("mqtt_user") or "BITTE_MQTT_USER_EINTRAGEN"
+    mqtt_pass = existing.get("mqtt_password") or "BITTE_MQTT_PASSWORT_EINTRAGEN"
+
     content = (
         "# Automatisch aus dem OilFox-Originaltraffic extrahierte Gerätedaten\n"
-        "# Bitte WLAN- und MQTT-Zugangsdaten vor dem Kompilieren anpassen:\n"
-        'wifi_ssid: "BITTE_WLAN_SSID_EINTRAGEN"\n'
-        'wifi_password: "BITTE_WLAN_PASSWORT_EINTRAGEN"\n'
-        'mqtt_broker: "192.168.1.5"\n'
-        'mqtt_user: "BITTE_MQTT_USER_EINTRAGEN"\n'
-        'mqtt_password: "BITTE_MQTT_PASSWORT_EINTRAGEN"\n\n'
+        "# Bitte WLAN- und MQTT-Zugangsdaten vor dem Kompilieren prüfen:\n"
+        f'wifi_ssid: "{wifi_ssid}"\n'
+        f'wifi_password: "{wifi_pass}"\n'
+        f'mqtt_broker: "{mqtt_broker}"\n'
+        f'mqtt_user: "{mqtt_user}"\n'
+        f'mqtt_password: "{mqtt_pass}"\n\n'
         "# Extrahierte OilFox-Cloud-Identität:\n"
         f'oilfox_serial: "{serial_number}"\n'
         f'oilfox_token: "{token}"\n'
@@ -134,11 +144,11 @@ def make_handler(
     firmware_bytes: bytes | None,
     firmware_md5: str | None,
     secrets_path: str,
-    extract_only: bool,
+    flash_now: bool,
 ):
     class OilFoxOTAHandler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
-            print(f"[{self.client_address}] {self.command} {self.path} -> {fmt % args}")
+            print(f"[{self.client_address[0]}] {self.command} {self.path} -> {fmt % args}")
 
         def do_POST(self):
             content_length = int(self.headers.get("Content-Length", 0))
@@ -168,21 +178,22 @@ def make_handler(
 
             if "get-latest-version" in parsed.path:
                 if "hwid" in query and not os.path.exists(secrets_path):
-                    save_extracted_secrets(secrets_path, serial_number=query["hwid"])
+                    save_extracted_secrets(secrets_path, serial_number=query["hwid"][0])
 
-                if extract_only:
+                if not flash_now:
                     payload = json.dumps({
                         "version": 176,
                         "firmwareurl": "http://metering.prod.oilfox.io/v1/firmware/get-latest-version",
                     }).encode("utf-8")
-                    print("[*] --extract-only aktiv -> melde Version 176 
+                    print("[*] Sicherheitsmodus (ohne --flashnow) -> melde Version 176 (kein Update).")
                 else:
                     download_url = "http://metering.prod.oilfox.io/v1/firmware/get-latest-version"
                     payload = json.dumps({
                         "version": 999,
                         "firmwareurl": download_url,
+                        "md5": firmware_md5,
                     }).encode("utf-8")
-                    print(f"[*] Versionsabfrage beantwortet -> verweise auf {download_url}")
+                    print(f"[!] --flashnow AKTIV -> weise OilFox an, {download_url} zu flashen!")
 
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -190,7 +201,7 @@ def make_handler(
                 self.end_headers()
                 self.wfile.write(payload)
 
-            elif parsed.path.endswith(".bin") and not extract_only and firmware_bytes is not None:
+            elif parsed.path.endswith(".bin") and flash_now and firmware_bytes is not None:
                 print(
                     f"[!] Liefere ESPHome-Firmware aus "
                     f"({len(firmware_bytes)} Bytes, MD5={firmware_md5})..."
@@ -222,9 +233,9 @@ def main():
         help=f"Zielpfad für die secrets.yaml (Standard: {DEFAULT_SECRETS_PATH})",
     )
     parser.add_argument(
-        "--extract-only",
+        "--flashnow",
         action="store_true",
-        help="Nur Gerätedaten in secrets.yaml speichern, noch kein Firmware-Update ausliefern",
+        help="Aktiviert das tatsächliche Ausliefern/Flashen der ESPHome-Firmware (ohne Flag wird nur extrahiert)",
     )
     parser.add_argument("--http-port", type=int, default=80, help="HTTP-Port (Standard: 80)")
     parser.add_argument("--https-port", type=int, default=443, help="HTTPS-Port (Standard: 443)")
@@ -233,10 +244,11 @@ def main():
     fw_bytes = None
     fw_md5 = None
 
-    if args.extract_only:
-        print("[*] Modus: --extract-only (es wird noch keine Firmware geflasht)")
+    if not args.flashnow:
+        print("[*] Modus: SICHERER EXTRAKTIONSMODUS (kein '--flashnow' gesetzt -> es wird NICHT geflasht)")
         print(f"[*] Extrahierte Gerätedaten werden gespeichert in: {os.path.abspath(args.secrets_out)}")
     else:
+        print("[!] Modus: --flashnow AKTIV -> Firmware-Update wird freigegeben!")
         validate_secrets_file(args.secrets_out)
 
         if not os.path.isfile(args.firmware):
@@ -249,7 +261,7 @@ def main():
         print(f"[*] Bereit mit Firmware: {os.path.abspath(args.firmware)}")
         print(f"[*] Größe: {len(fw_bytes)} Bytes | MD5: {fw_md5}")
 
-    handler = make_handler(fw_bytes, fw_md5, args.secrets_out, args.extract_only)
+    handler = make_handler(fw_bytes, fw_md5, args.secrets_out, args.flashnow)
 
     http_server_inst = ThreadingHTTPServer(("0.0.0.0", args.http_port), handler)
     threading.Thread(target=http_server_inst.serve_forever, daemon=True).start()
