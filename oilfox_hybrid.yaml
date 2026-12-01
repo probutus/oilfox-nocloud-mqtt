@@ -15,7 +15,7 @@ substitutions:
   oilfox_useragent: "ESP8266HTTPClient"
 
 preferences:
-  flash_write_interval: 0s
+  flash_write_interval: 1s
 
 esphome:
   name: ${device_name}
@@ -24,6 +24,46 @@ esphome:
   includes:
     - oilfox_isr.h
   on_boot:
+    # 4. Download-Endpunkte für Flash-Konfigurationssektoren im Web-Server registrieren
+    # 4. Download-Endpunkte für Flash-Konfigurationssektoren im Web-Server registrieren
+    - priority: -50
+      then:
+        - lambda: |-
+            auto *ws = esphome::web_server_base::global_web_server_base;
+            if (ws != nullptr && ws->get_server() != nullptr) {
+              auto register_flash_dump = [](AsyncWebServer *srv, const char *uri, const char *filename, uint32_t offset, size_t total_len) {
+                srv->on(uri, HTTP_GET, [filename, offset, total_len](AsyncWebServerRequest *request) {
+                  auto sent = std::make_shared<size_t>(0);
+                  AsyncWebServerResponse *resp = request->beginChunkedResponse(
+                      "application/octet-stream",
+                      [offset, total_len, sent](uint8_t *buffer, size_t maxLen, size_t index) -> size_t {
+                        if (*sent >= total_len) return 0;
+                        size_t to_read = std::min(maxLen, total_len - *sent);
+                        to_read = (to_read / 4) * 4;
+                        if (to_read == 0 && (total_len - *sent) > 0) {
+                          uint32_t word = 0;
+                          if (!ESP.flashRead(offset + *sent, &word, 4)) return 0;
+                          size_t rem = std::min(maxLen, total_len - *sent);
+                          memcpy(buffer, &word, rem);
+                          *sent += rem;
+                          return rem;
+                        }
+                        if (!ESP.flashRead(offset + *sent, (uint32_t *)buffer, to_read)) return 0;
+                        *sent += to_read;
+                        return to_read;
+                      });
+                  char disp[96];
+                  snprintf(disp, sizeof(disp), "attachment; filename=\"%s\"", filename);
+                  resp->addHeader("Content-Disposition", disp);
+                  request->send(resp);
+                });
+              };
+
+              register_flash_dump(ws->get_server(), "/backup_eeprom.bin",  "oilfox_orig_eeprom_0x3FB000.bin", 0x3FB000, 4096);
+              register_flash_dump(ws->get_server(), "/backup_esphome.bin", "oilfox_esphome_cfg_0x3FA000.bin", 0x3FA000, 4096);
+              register_flash_dump(ws->get_server(), "/backup_rfcal.bin",   "oilfox_rf_cal_0x3FC000.bin",      0x3FC000, 16384);
+            }
+
     # 1. Pins vorbereiten + nRF51822-Status prüfen + RTC-Alarm löschen
     - priority: 800
       then:
@@ -330,7 +370,16 @@ web_server:
 
 ota:
   - platform: esphome
-    password: "oilfox_ota_update"
+    password: "oilfox"
+
+safe_mode:
+  boot_is_good_after: 1min
+  num_attempts: 3
+  on_safe_mode:
+    then:
+      - lambda: |-
+          pinMode(13, OUTPUT);
+          digitalWrite(13, HIGH);
 
 mqtt:
   id: mqtt_client
@@ -607,6 +656,27 @@ button:
       sorting_group_id: grp_control
       sorting_weight: 40
 
+text_sensor:
+  - platform: template
+    name: "Backup: Original-EEPROM (4 KB)"
+    icon: "mdi:download"
+    web_server:
+      sorting_group_id: grp_control
+      sorting_weight: 60
+    lambda: |-
+      return std::string("http://") + WiFi.localIP().toString().c_str() + "/backup_eeprom.bin";
+    update_interval: 30s
+
+  - platform: template
+    name: "Backup: ESPHome-Konfig (4 KB)"
+    icon: "mdi:download"
+    web_server:
+      sorting_group_id: grp_control
+      sorting_weight: 65
+    lambda: |-
+      return std::string("http://") + WiFi.localIP().toString().c_str() + "/backup_esphome.bin";
+    update_interval: 30s
+
 switch:
   - platform: template
     id: stay_awake
@@ -871,4 +941,41 @@ script:
             id(mqtt_client).set_password(id(cfg_mqtt_pass).state.c_str());
             id(mqtt_client).enable();
           }
+
+binary_sensor:
+  - platform: gpio
+    id: hardware_button
+    name: "Gehäusetaster"
+    pin:
+      number: GPIO12
+      mode:
+        input: true
+        pullup: true
+      inverted: true
+    web_server:
+      sorting_group_id: grp_control
+      sorting_weight: 50
+    filters:
+      - delayed_on: 50ms
+    on_press:
+      then:
+        - delay: 9s
+        - if:
+            condition:
+              binary_sensor.is_on: hardware_button
+            then:
+              - switch.turn_on: stay_awake
+              - lambda: |-
+                  if ((WiFi.getMode() & WIFI_AP) == 0) {
+                    ESP_LOGW("oilfox", "Extra-langer Tastendruck (>9s) -> Starte Rettungs-Hotspot 'OilFox-Setup'!");
+                    WiFi.mode(WIFI_AP_STA);
+                    WiFi.softAP("OilFox-Setup", "oilfoxsetup");
+                  }
+              - output.turn_on: led_p6_alert
+              - delay: 500ms
+              - output.turn_off: led_p6_alert
+              - delay: 500ms
+              - output.turn_on: led_p6_alert
+              - delay: 500ms
+              - output.turn_off: led_p6_alert
 
