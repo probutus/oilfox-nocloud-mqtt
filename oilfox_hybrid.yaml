@@ -24,7 +24,7 @@ esphome:
   includes:
     - oilfox_isr.h
   on_boot:
-    # 4. Download-Endpunkte für Flash-Konfigurationssektoren im Web-Server registrieren
+    # 0. Download-Endpunkte für Flash-Konfigurationssektoren im Web-Server registrieren
     # 4. Download-Endpunkte für Flash-Konfigurationssektoren im Web-Server registrieren
     - priority: -50
       then:
@@ -33,29 +33,21 @@ esphome:
             if (ws != nullptr && ws->get_server() != nullptr) {
               auto register_flash_dump = [](AsyncWebServer *srv, const char *uri, const char *filename, uint32_t offset, size_t total_len) {
                 srv->on(uri, HTTP_GET, [filename, offset, total_len](AsyncWebServerRequest *request) {
-                  auto sent = std::make_shared<size_t>(0);
-                  AsyncWebServerResponse *resp = request->beginChunkedResponse(
-                      "application/octet-stream",
-                      [offset, total_len, sent](uint8_t *buffer, size_t maxLen, size_t index) -> size_t {
-                        if (*sent >= total_len) return 0;
-                        size_t to_read = std::min(maxLen, total_len - *sent);
-                        to_read = (to_read / 4) * 4;
-                        if (to_read == 0 && (total_len - *sent) > 0) {
-                          uint32_t word = 0;
-                          if (!ESP.flashRead(offset + *sent, &word, 4)) return 0;
-                          size_t rem = std::min(maxLen, total_len - *sent);
-                          memcpy(buffer, &word, rem);
-                          *sent += rem;
-                          return rem;
-                        }
-                        if (!ESP.flashRead(offset + *sent, (uint32_t *)buffer, to_read)) return 0;
-                        *sent += to_read;
-                        return to_read;
-                      });
-                  char disp[96];
-                  snprintf(disp, sizeof(disp), "attachment; filename=\"%s\"", filename);
-                  resp->addHeader("Content-Disposition", disp);
-                  request->send(resp);
+                  AsyncResponseStream *stream = request->beginResponseStream("application/octet-stream");
+                  std::array<char, 96> disp{};
+                  snprintf(disp.data(), disp.size(), "attachment; filename=\"%s\"", filename);
+                  stream->addHeader("Content-Disposition", disp.data());
+
+                  alignas(4) std::array<uint8_t, 256> chunk{};
+                  for (size_t pos = 0; pos < total_len; pos += chunk.size()) {
+                    size_t n = std::min(chunk.size(), total_len - pos);
+                    if (!ESP.flashRead(offset + pos, reinterpret_cast<uint32_t *>(chunk.data()), n)) {
+                      ESP_LOGE("flash_dump", "flashRead Fehler bei 0x%06X", (unsigned)(offset + pos));
+                      break;
+                    }
+                    stream->write(chunk.data(), n);
+                  }
+                  request->send(stream);
                 });
               };
 
@@ -686,6 +678,16 @@ switch:
     web_server:
       sorting_group_id: grp_control
       sorting_weight: 20
+    on_turn_off:
+      then:
+        - delay: 15s
+        - if:
+            condition:
+              and:
+                - switch.is_off: stay_awake
+                - mqtt.connected:
+            then:
+              - script.execute: shutdown_sequence
 
   - platform: template
     id: cloud_upload_enabled
