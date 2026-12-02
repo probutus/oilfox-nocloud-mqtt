@@ -267,7 +267,7 @@ esphome:
 
                 } else if (cmd == "BATT") {
                   id(battery_raw).update();
-                  int adc_raw = isnan(id(battery_raw).state) ? 680 : (int)roundf((id(battery_raw).state / 5.8f) * 1024.0f);
+                  int adc_raw = isnan(id(battery_raw).state) ? 680 : (int)roundf((id(battery_raw).state / 5.04f) * 1024.0f);
                   send_nrf_response(std::to_string(adc_raw) + "#OK#");
 
                 } else if (cmd == "TEST_LONG") {
@@ -628,7 +628,7 @@ sensor:
       sorting_group_id: grp_tank
       sorting_weight: 50
     filters:
-      - multiply: 5.8
+      - multiply: 5.04
 
 deep_sleep:
   id: deep_sleep_1
@@ -815,14 +815,14 @@ script:
             id(fill_level_pct).publish_state(pct);
             id(remaining_liters).publish_state(liters);
 
-            if (pct >= 10.0f) id(led_p1_bar1).turn_on(); else id(led_p1_bar1).turn_off();
-            if (pct >= 30.0f) id(led_p2_bar2).turn_on(); else id(led_p2_bar2).turn_off();
+            if (pct >= 90.0f) id(led_p1_bar1).turn_on(); else id(led_p1_bar1).turn_off();
+            if (pct >= 70.0f) id(led_p2_bar2).turn_on(); else id(led_p2_bar2).turn_off();
             if (pct >= 50.0f) id(led_p3_bar3).turn_on(); else id(led_p3_bar3).turn_off();
-            if (pct >= 70.0f) id(led_p4_bar4).turn_on(); else id(led_p4_bar4).turn_off();
-            if (pct >= 90.0f) id(led_p5_bar5).turn_on(); else id(led_p5_bar5).turn_off();
+            if (pct >= 30.0f) id(led_p4_bar4).turn_on(); else id(led_p4_bar4).turn_off();
+            if (pct >= 10.0f) id(led_p5_bar5).turn_on(); else id(led_p5_bar5).turn_off();
             id(led_p6_alert).turn_off();
             if (id(cloud_upload_enabled).state) {
-              int batt_adc = isnan(id(battery_raw).state) ? 680 : (int)roundf((id(battery_raw).state / 5.8f) * 1024.0f);
+              int batt_adc = isnan(id(battery_raw).state) ? 680 : (int)roundf((id(battery_raw).state / 5.04f) * 1024.0f);
 
               std::string payload = "{\"token\":\"";
               payload += id(cfg_oilfox_token).state;
