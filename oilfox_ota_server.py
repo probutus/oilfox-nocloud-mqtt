@@ -20,9 +20,9 @@ import threading
 from urllib.parse import parse_qs, urlparse
 
 DEFAULT_FIRMWARE = os.path.join(
-    "esphome_project", ".esphome", "build", "oilfox", ".pioenvs", "oilfox", "firmware.bin"
+    ".esphome", "build", "oilfox", ".pioenvs", "oilfox", "firmware.bin"
 )
-DEFAULT_SECRETS_PATH = os.path.join("esphome_project", "secrets.yaml")
+DEFAULT_SECRETS_PATH = os.path.join("secrets.yaml")
 CERT_FILE = "/tmp/oilfox_ota_cert.pem"
 KEY_FILE = "/tmp/oilfox_ota_key.pem"
 
@@ -187,9 +187,9 @@ def make_handler(
                     }).encode("utf-8")
                     print("[*] Sicherheitsmodus (ohne --flashnow) -> melde Version 176 (kein Update).")
                 else:
-                    download_url = "http://metering.prod.oilfox.io/v1/firmware/get-latest-version"
+                    download_url = "http://metering.prod.oilfox.io/download/oilfox_hybrid.bin"
                     payload = json.dumps({
-                        "version": 999,
+                        "version": 177,
                         "firmwareurl": download_url,
                         "md5": firmware_md5,
                     }).encode("utf-8")
