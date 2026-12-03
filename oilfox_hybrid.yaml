@@ -749,12 +749,15 @@ script:
                 pinMode(15, OUTPUT);
                 digitalWrite(15, LOW);
                 pinMode(14, INPUT);
+
+                ESP_LOGI("oilfox", "WiFi -> Modem-Sleep für die Messung");
                 WiFi.setSleepMode(WIFI_MODEM_SLEEP);
-                delay(200);
+                delay(100);
+
                 int raw_triggers = 0;
 
                 for (int run = 0; run < 5; run++) {
-                  // ===== Messung 1: sehr kurzer Einzelpuls (Original: FUN_40206928) =====
+                  // Messung 1: kurzer Einzelpuls
                   {
                     oilfox_echo_detected = false;
                     oilfox_echo_ccount = 0;
@@ -762,33 +765,24 @@ script:
                     noInterrupts();
                     asm volatile("esync; rsr %0, ccount" : "=a"(start_ccount));
                     GPES = (1 << 15);
-                    delayMicroseconds(4);   // sehr kurzer Puls
+                    delayMicroseconds(4);
                     GPEC = (1 << 15);
                     interrupts();
-
                     GPIO_REG_WRITE(GPIO_STATUS_W1TC_ADDRESS, (1 << 14));
                     oilfox_echo_detected = false;
                     attachInterrupt(digitalPinToInterrupt(14), oilfox_echo_isr, FALLING);
-
                     uint32_t timeout_ticks = 5000U * 80U;
-                    while (!oilfox_echo_detected && (uint32_t)(ESP.getCycleCount() - start_ccount) < timeout_ticks) {
-                      yield();
-                    }
+                    while (!oilfox_echo_detected && (uint32_t)(ESP.getCycleCount() - start_ccount) < timeout_ticks) yield();
                     detachInterrupt(digitalPinToInterrupt(14));
-
                     if (oilfox_echo_detected) {
                       raw_triggers++;
                       uint32_t raw_ticks = oilfox_echo_ccount - start_ccount;
-                      float tof_us = raw_ticks / 80.0f;
-                      float dist_cm = (tof_us * speed_cm_us) / 2.0f;
-                      if (dist_cm >= 15.0f && dist_cm <= 350.0f) {
-                        raw_matrix.at(run).at(0) = (double)dist_cm;
-                      }
+                      float dist_cm = ((raw_ticks / 80.0f) * speed_cm_us) / 2.0f;
+                      if (dist_cm >= 15.0f && dist_cm <= 350.0f) raw_matrix.at(run).at(0) = (double)dist_cm;
                     }
                     delay(20);
                   }
-
-                  // ===== Messung 2: etwas längerer Einzelpuls (Original: FUN_40206a4c) =====
+                  // Messung 2: längerer Einzelpuls
                   {
                     oilfox_echo_detected = false;
                     oilfox_echo_ccount = 0;
@@ -796,35 +790,25 @@ script:
                     noInterrupts();
                     asm volatile("esync; rsr %0, ccount" : "=a"(start_ccount));
                     GPES = (1 << 15);
-                    delayMicroseconds(8);   // etwas länger
+                    delayMicroseconds(8);
                     GPEC = (1 << 15);
                     interrupts();
-
                     while ((uint32_t)(ESP.getCycleCount() - start_ccount) < (1500U * 80U)) {}
-
                     GPIO_REG_WRITE(GPIO_STATUS_W1TC_ADDRESS, (1 << 14));
                     oilfox_echo_detected = false;
                     attachInterrupt(digitalPinToInterrupt(14), oilfox_echo_isr, FALLING);
-
                     uint32_t timeout_ticks = 5000U * 80U;
-                    while (!oilfox_echo_detected && (uint32_t)(ESP.getCycleCount() - start_ccount) < timeout_ticks) {
-                      yield();
-                    }
+                    while (!oilfox_echo_detected && (uint32_t)(ESP.getCycleCount() - start_ccount) < timeout_ticks) yield();
                     detachInterrupt(digitalPinToInterrupt(14));
-
                     if (oilfox_echo_detected) {
                       raw_triggers++;
                       uint32_t raw_ticks = oilfox_echo_ccount - start_ccount;
-                      float tof_us = raw_ticks / 80.0f;
-                      float dist_cm = (tof_us * speed_cm_us) / 2.0f;
-                      if (dist_cm >= 15.0f && dist_cm <= 350.0f) {
-                        raw_matrix.at(run).at(1) = (double)dist_cm;
-                      }
+                      float dist_cm = ((raw_ticks / 80.0f) * speed_cm_us) / 2.0f;
+                      if (dist_cm >= 15.0f && dist_cm <= 350.0f) raw_matrix.at(run).at(1) = (double)dist_cm;
                     }
                     delay(60);
                   }
-
-                  // ===== Messungen 3–12: bestehende Burst-Sequenz =====
+                  // Burst-Sequenz
                   for (int s = 0; s < 10; s++) {
                     const auto &st = steps.at(s);
                     oilfox_echo_detected = false;
@@ -871,75 +855,67 @@ script:
                     delay(st.settle_ms);
                   }
                 }
-  
-                // Zweistufige Auswertung:
-                // Stufe A: Einzelpuls (Index 0-1) + Schritte 0..5 (Blanking <= 3500 us)
-                // Stufe B: Schritte 6..9 (Blanking 4500..10000 us) -> nur wenn Stufe A leer ist
-                std::array<float, 40> near_vals{};
-                int near_cnt = 0;
-                std::array<float, 20> far_vals{};
-                int far_cnt = 0;
-      
+
+                ESP_LOGI("oilfox", "WiFi -> normaler Sleep-Modus");
+                WiFi.setSleepMode(WIFI_NONE_SLEEP);
+
+                // Auswertung: kürzester plausibler Cluster
+                std::array<float, 60> all_vals{};
+                int all_cnt = 0;
+                float max_plausible = id(cfg_tank_height_cm).state + 20.0f;
+
                 for (int run = 0; run < 5; run++) {
-                  // Einzelpuls-Messungen (Index 0 und 1) gehören zu Near
-                  for (int c = 0; c < 2; c++) {
+                  for (int c = 0; c < 12; c++) {
                     double v = raw_matrix.at(run).at(c);
-                    if (v >= 42.0 && v <= 350.0 && near_cnt < 40) {
-                      near_vals.at(near_cnt++) = (float)v;
-                    }
-                  }
-                  // Burst-Messungen
-                  for (int s = 0; s < 10; s++) {
-                    double v = raw_matrix.at(run).at(s + 2);
-                    if (v >= 42.0 && v <= 350.0) {
-                      if (s <= 5 && near_cnt < 40) {
-                        near_vals.at(near_cnt++) = (float)v;
-                      } else if (s > 5 && far_cnt < 20) {
-                        far_vals.at(far_cnt++) = (float)v;
-                      }
+                    if (v >= 40.0 && v <= max_plausible && all_cnt < 60) {
+                      all_vals.at(all_cnt++) = (float)v;
                     }
                   }
                 }
 
                 float chosen_dist = -1.0f;
                 int chosen_hits = 0;
-                int chosen_step = -1;
-  
-                auto pick_primary_echo = [](std::array<float, 40> &arr, int cnt) -> float {
-                  for (int i = 0; i < cnt - 1; i++) {
-                    for (int j = i + 1; j < cnt; j++) {
-                      if (arr.at(j) < arr.at(i)) {
-                        float tmp = arr.at(i);
-                        arr.at(i) = arr.at(j);
-                        arr.at(j) = tmp;
+                int chosen_step = 0;
+
+                if (all_cnt >= 2) {
+                  for (int i = 0; i < all_cnt - 1; i++) {
+                    for (int j = i + 1; j < all_cnt; j++) {
+                      if (all_vals.at(j) < all_vals.at(i)) {
+                        float tmp = all_vals.at(i);
+                        all_vals.at(i) = all_vals.at(j);
+                        all_vals.at(j) = tmp;
                       }
                     }
                   }
-                  for (int i = 0; i < cnt - 1; i++) {
-                    if (fabsf(arr.at(i + 1) - arr.at(i)) <= 8.0f) {
-                      return (arr.at(i) + arr.at(i + 1)) / 2.0f;
+                  float best_mean = 9999.0f;
+                  int best_size = 0;
+                  for (int i = 0; i < all_cnt; i++) {
+                    int size = 1;
+                    float sum = all_vals.at(i);
+                    for (int j = i + 1; j < all_cnt; j++) {
+                      if (all_vals.at(j) - all_vals.at(i) <= 12.0f) {
+                        size++;
+                        sum += all_vals.at(j);
+                      } else break;
+                    }
+                    if (size >= 2) {
+                      float mean = sum / size;
+                      if (mean < best_mean) {
+                        best_mean = mean;
+                        best_size = size;
+                      }
                     }
                   }
-                  return arr.at(cnt / 2);
-                };
-      
-                if (near_cnt >= 2) {
-                  chosen_dist = pick_primary_echo(near_vals, near_cnt);
-                  chosen_hits = near_cnt;
-                  chosen_step = 0;
-                } else if (far_cnt > 0) {
-                  std::array<float, 40> tmp_far{};
-                  for (int i = 0; i < far_cnt; i++) tmp_far.at(i) = far_vals.at(i);
-                  chosen_dist = pick_primary_echo(tmp_far, far_cnt);
-                  chosen_hits = far_cnt;
-                  chosen_step = 6;
-                } else if (near_cnt == 1) {
-                  chosen_dist = near_vals.at(0);
+                  if (best_size >= 2) {
+                    chosen_dist = best_mean;
+                    chosen_hits = best_size;
+                  }
+                } else if (all_cnt == 1) {
+                  chosen_dist = all_vals.at(0);
                   chosen_hits = 1;
-                  chosen_step = 0;
                 }
 
-                // Rohmatrix ins Debug-Log ausgeben (alle 12 Werte pro Run)
+                // Rohmatrix ausgeben (12 Werte)
                 for (int r = 0; r < 5; r++) {
                   ESP_LOGI("raw_matrix", "Run %d: [%.1f, %.1f, %.1f, %.1f, %.1f, %.1f, %.1f, %.1f, %.1f, %.1f, %.1f, %.1f]",
                            r,
