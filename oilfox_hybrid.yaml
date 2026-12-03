@@ -690,6 +690,15 @@ switch:
               - script.execute: shutdown_sequence
 
   - platform: template
+    id: skip_measurement
+    name: "Messung pausieren (OTA-Schutz)"
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    web_server:
+      sorting_group_id: grp_control
+      sorting_weight: 25
+
+  - platform: template
     id: cloud_upload_enabled
     name: "Cloud-Upload (OilFox)"
     optimistic: true
@@ -702,225 +711,231 @@ script:
   - id: run_measurement_cycle
     mode: single
     then:
-      - output.turn_on: ultrasonic_power
-      - delay: 250ms
-      - component.update: tank_temp
-      - component.update: battery_raw
-      - lambda: |-
-          float temp = isnan(id(tank_temp).state) ? 20.0f : id(tank_temp).state;
-          float speed_cm_us = (331.3f + 0.606f * temp) / 10000.0f;
-
-          struct PulseStep { uint8_t pulses; uint32_t blank_us; uint32_t timeout_us; uint32_t settle_ms; };
-          const std::array<PulseStep, 10> steps = {{
-            { 1, 2000, 10000,  72},
-            { 2, 2000, 10000,  72},
-            { 3, 2500, 10000, 144},
-            { 4, 2500, 10000, 150},
-            { 8, 3500, 10000, 300},
-            {16, 3500, 10000, 360},
-            {16, 4500, 10000, 360},
-            {16, 5500, 10000, 360},
-            {32, 7000, 20000, 360},
-            {32, 10000, 20000, 360}
-          }};
-
-          static std::array<std::array<double, 12>, 5> raw_matrix{};
-          for (auto &row : raw_matrix) {
-            row.fill(-1.0);
-          }
-
-          pinMode(15, OUTPUT);
-          digitalWrite(15, LOW);
-          pinMode(14, INPUT);
-
-          int raw_triggers = 0;
-
-          for (int run = 0; run < 5; run++) {
-            for (int s = 0; s < 10; s++) {
-              const auto &st = steps.at(s);
-              oilfox_echo_detected = false;
-              oilfox_echo_ccount = 0;
-
-              uint32_t start_ccount = 0;
-              asm volatile("esync; rsr %0, ccount" : "=a"(start_ccount));
-
-              for (uint8_t p = 0; p < st.pulses; p++) {
-                GPES = (1 << 15);
-                delayMicroseconds(12);
-                GPEC = (1 << 15);
-                delayMicroseconds(12);
-              }
-
-              while ((uint32_t)(ESP.getCycleCount() - start_ccount) < (st.blank_us * 80U)) {}
-
-              oilfox_echo_detected = false;
-              attachInterrupt(digitalPinToInterrupt(14), oilfox_echo_isr, FALLING);
-
-              uint32_t timeout_ticks = st.timeout_us * 80U;
-              while (!oilfox_echo_detected && (uint32_t)(ESP.getCycleCount() - start_ccount) < timeout_ticks) {
-                 yield();
-              }
-
-              detachInterrupt(digitalPinToInterrupt(14));
-
-              if (oilfox_echo_detected) {
-                raw_triggers++;
-                uint32_t raw_ticks = oilfox_echo_ccount - start_ccount;
-                uint32_t burst_half_ticks = (uint32_t)st.pulses * 12U * 80U;
-                uint32_t tof_ticks = (raw_ticks > burst_half_ticks) ? (raw_ticks - burst_half_ticks) : 0U;
-                float tof_us = tof_ticks / 80.0f;
-                float dist_cm = (tof_us * speed_cm_us) / 2.0f;
-
-                if (dist_cm >= 15.0f && dist_cm <= 350.0f) {
-                  raw_matrix.at(run).at(s + 2) = (double)dist_cm;
-                }
-              }
-
-              delay(st.settle_ms);
-            }
-          }
-
-          // Konsistente Schritt-Auswertung über alle 5 Läufe (mind. 3/5 Treffer innerhalb 5 cm)
-          float chosen_dist = -1.0f;
-          int chosen_hits = 0;
-          int chosen_step = -1;
-
-          for (int s = 0; s < 10; s++) {
-            std::array<float, 5> col_vals{};
-            int cnt = 0;
-            for (int run = 0; run < 5; run++) {
-              double v = raw_matrix.at(run).at(s + 2);
-              if (v > 0.0) {
-                col_vals.at(cnt++) = (float)v;
-              }
-            }
-            if (cnt >= 3) {
-              for (int i = 0; i < cnt - 1; i++) {
-                for (int j = i + 1; j < cnt; j++) {
-                  if (col_vals.at(j) < col_vals.at(i)) {
-                    float tmp = col_vals.at(i);
-                    col_vals.at(i) = col_vals.at(j);
-                    col_vals.at(j) = tmp;
-                  }
-                }
-              }
-              float med = col_vals.at(cnt / 2);
-              int consistent = 0;
-              for (int i = 0; i < cnt; i++) {
-                if (fabsf(col_vals.at(i) - med) <= 5.0f) consistent++;
-              }
-              if (consistent >= 3) {
-                chosen_dist = med;
-                chosen_hits = consistent;
-                chosen_step = s;
-                break;
-              }
-            }
-          }
-          // Fallback: falls kein Schritt >= 3 konsistente Treffer hat, Median aller validen Matrix-Werte
-          if (chosen_dist < 0.0f) {
-            std::array<float, 50> all_vals{};
-            int total_cnt = 0;
-            for (int run = 0; run < 5; run++) {
-              for (int s = 0; s < 10; s++) {
-                double v = raw_matrix.at(run).at(s + 2);
-                if (v > 0.0 && total_cnt < 50) {
-                  all_vals.at(total_cnt++) = (float)v;
-                }
-              }
-            }
-            if (total_cnt > 0) {
-              for (int i = 0; i < total_cnt - 1; i++) {
-                for (int j = i + 1; j < total_cnt; j++) {
-                  if (all_vals.at(j) < all_vals.at(i)) {
-                    float tmp = all_vals.at(i);
-                    all_vals.at(i) = all_vals.at(j);
-                    all_vals.at(j) = tmp;
-                  }
-                }
-              }
-              chosen_dist = all_vals.at(total_cnt / 4);
-              chosen_hits = total_cnt;
-
-            }
-          }
-
-          // Rohmatrix ins Debug-Log ausgeben (zur exakten Diagnose der Tank-Echos)
-          for (int r = 0; r < 5; r++) {
-            ESP_LOGI("raw_matrix", "Run %d: [%.1f, %.1f, %.1f, %.1f, %.1f, %.1f, %.1f, %.1f, %.1f, %.1f]",
-                     r,
-                     raw_matrix.at(r).at(2), raw_matrix.at(r).at(3), raw_matrix.at(r).at(4),
-                     raw_matrix.at(r).at(5), raw_matrix.at(r).at(6), raw_matrix.at(r).at(7),
-                     raw_matrix.at(r).at(8), raw_matrix.at(r).at(9), raw_matrix.at(r).at(10),
-                     raw_matrix.at(r).at(11));
-          }
-
-          ESP_LOGI("ultrasonic", "ISR-Messung: GPIO14_now=%d | RawTriggers=%d | Schritt=%d | Treffer=%d",
-                   digitalRead(14), raw_triggers, chosen_step, chosen_hits);
-
-          if (chosen_dist > 0.0f) {
-            float dist = chosen_dist + id(cfg_dist_trim_cm).state;
-            float h_total = id(cfg_tank_height_cm).state;
-            float offset = id(cfg_sensor_offset_cm).state;
-            float max_oil = h_total - offset;
-            float oil_h = std::max(0.0f, std::min(max_oil, h_total - dist));
-            float pct = (oil_h / max_oil) * 100.0f;
-            float liters = (pct / 100.0f) * id(cfg_tank_volume_l).state;
-
-            ESP_LOGI("oilfox", "Messung OK (Schritt %d, %d Treffer): Distanz=%.1f cm | Fuellstand=%.1f%% | Rest=%.0f L",
-                     chosen_step, chosen_hits, dist, pct, liters);
-
-            id(distance_cm).publish_state(dist);
-            id(fill_level_pct).publish_state(pct);
-            id(remaining_liters).publish_state(liters);
-
-            if (pct >= 90.0f) id(led_p1_bar1).turn_on(); else id(led_p1_bar1).turn_off();
-            if (pct >= 70.0f) id(led_p2_bar2).turn_on(); else id(led_p2_bar2).turn_off();
-            if (pct >= 50.0f) id(led_p3_bar3).turn_on(); else id(led_p3_bar3).turn_off();
-            if (pct >= 30.0f) id(led_p4_bar4).turn_on(); else id(led_p4_bar4).turn_off();
-            if (pct >= 10.0f) id(led_p5_bar5).turn_on(); else id(led_p5_bar5).turn_off();
-            id(led_p6_alert).turn_off();
-
-            if (id(cloud_upload_enabled).state) {
-              int batt_adc = isnan(id(battery_raw).state) ? 680 : (int)roundf((id(battery_raw).state / 5.04f) * 1024.0f);
-              std::string payload = "{\"token\":\"";
-              payload += id(cfg_oilfox_token).state;
-              payload += "\",\"hwid\":\"${oilfox_factory_hwid}\",\"value\":";
-              payload += std::to_string((double)dist);
-              payload += ",\"battery\":";
-              payload += std::to_string(batt_adc);
-              payload += ",\"version\":\"${oilfox_sw_version}\",\"temperature\":";
-              payload += std::to_string((double)temp);
-              payload += ",\"serialNumber\":\"${oilfox_serial_number}\",\"measurements\":[";
-              for (int r = 0; r < 5; r++) {
-                if (r > 0) payload += ",";
-                payload += "[";
-                for (int c = 0; c < 12; c++) {
-                  if (c > 0) payload += ",";
-                  std::array<char, 16> val_buf{};
-                  snprintf(val_buf.data(), val_buf.size(), "%.1f", raw_matrix.at(r).at(c));
-                  payload += val_buf.data();
-                }
-                payload += "]";
-              }
-              payload += "]}";
-              ESP_LOGI("oilfox", "Sende Cloud-Upload an %s...", id(cfg_oilfox_url).state.c_str());
-              id(oilfox_http).post(id(cfg_oilfox_url).state.c_str(), payload, {{"Content-Type", "application/json"}});
-            }
-          } else {
-            ESP_LOGW("oilfox", "Kein gültiges Ultraschall-Echo empfangen!");
-            id(led_p6_alert).turn_on();
-          }
-      - output.turn_off: ultrasonic_power
-      - delay: 2s
       - if:
           condition:
-            and:
-              - mqtt.connected:
-              - switch.is_off: stay_awake
+            switch.is_on: skip_measurement
           then:
-            - script.execute: shutdown_sequence
+            - logger.log:
+                level: WARN
+                tag: "oilfox"
+                format: "Messung übersprungen: 'Messung pausieren (OTA-Schutz)' ist aktiv!"
+          else:
+            - output.turn_on: ultrasonic_power
+            - delay: 250ms
+            - component.update: tank_temp
+            - component.update: battery_raw
+            - lambda: |-
+                float temp = isnan(id(tank_temp).state) ? 20.0f : id(tank_temp).state;
+                float speed_cm_us = (331.3f + 0.606f * temp) / 10000.0f;
 
+                struct PulseStep { uint8_t pulses; uint32_t blank_us; uint32_t timeout_us; uint32_t settle_ms; };
+                const std::array<PulseStep, 10> steps = {{
+                  { 1, 2000, 10000,  72},
+                  { 2, 2000, 10000,  72},
+                  { 3, 2500, 10000, 144},
+                  { 4, 2500, 10000, 150},
+                  { 8, 3500, 10000, 300},
+                  {16, 3500, 10000, 360},
+                  {16, 4500, 10000, 360},
+                  {16, 5500, 10000, 360},
+                  {32, 7000, 20000, 360},
+                  {32, 10000, 20000, 360}
+                }};
+
+                static std::array<std::array<double, 12>, 5> raw_matrix{};
+                for (auto &row : raw_matrix) {
+                  row.fill(-1.0);
+                }
+  
+                pinMode(15, OUTPUT);
+                digitalWrite(15, LOW);
+                pinMode(14, INPUT);
+                WiFi.setSleepMode(WIFI_MODEM_SLEEP);
+                delay(200);
+                int raw_triggers = 0;
+  
+                for (int run = 0; run < 5; run++) {
+                  for (int s = 0; s < 10; s++) {
+                    const auto &st = steps.at(s);
+                    oilfox_echo_detected = false;
+                    oilfox_echo_ccount = 0;
+  
+                    uint32_t start_ccount = 0;
+                    noInterrupts();
+                    asm volatile("esync; rsr %0, ccount" : "=a"(start_ccount));
+      
+                    for (uint8_t p = 0; p < st.pulses; p++) {
+                      GPES = (1 << 15);
+                      delayMicroseconds(12);
+                      GPEC = (1 << 15);
+                      delayMicroseconds(13);
+                    }
+                    interrupts();
+      
+                    while ((uint32_t)(ESP.getCycleCount() - start_ccount) < (st.blank_us * 80U)) {}
+      
+                    oilfox_echo_detected = false;
+                    attachInterrupt(digitalPinToInterrupt(14), oilfox_echo_isr, FALLING);
+      
+                    uint32_t timeout_ticks = st.timeout_us * 80U;
+                    while (!oilfox_echo_detected && (uint32_t)(ESP.getCycleCount() - start_ccount) < timeout_ticks) {
+                       yield();
+                    }
+  
+                    detachInterrupt(digitalPinToInterrupt(14));
+  
+                    if (oilfox_echo_detected) {
+                      raw_triggers++;
+                      uint32_t raw_ticks = oilfox_echo_ccount - start_ccount;
+                      uint32_t burst_half_ticks = (uint32_t)st.pulses * 12U * 80U;
+                      uint32_t tof_ticks = (raw_ticks > burst_half_ticks) ? (raw_ticks - burst_half_ticks) : 0U;
+                      float tof_us = tof_ticks / 80.0f;
+                      float dist_cm = (tof_us * speed_cm_us) / 2.0f;
+      
+                      if (dist_cm >= 15.0f && dist_cm <= 350.0f) {
+                        raw_matrix.at(run).at(s + 2) = (double)dist_cm;
+                      }
+                    }
+  
+                    delay(st.settle_ms);
+                  }
+                }
+  
+                // Zweistufige Auswertung:
+                // Stufe A: Schritte 0..5 (Blanking <= 3500 us) -> ideal für volle bis halbvolle Tanks
+                // Stufe B: Schritte 6..9 (Blanking 4500..10000 us) -> nur wenn Stufe A leer ist (tiefer/leerer Tank)
+                std::array<float, 30> near_vals{};
+                int near_cnt = 0;
+                std::array<float, 20> far_vals{};
+                int far_cnt = 0;
+      
+                for (int run = 0; run < 5; run++) {
+                  for (int s = 0; s < 10; s++) {
+                    double v = raw_matrix.at(run).at(s + 2);
+                    if (v >= 42.0 && v <= 350.0) {
+                      if (s <= 5 && near_cnt < 30) {
+                        near_vals.at(near_cnt++) = (float)v;
+                      } else if (s > 5 && far_cnt < 20) {
+                        far_vals.at(far_cnt++) = (float)v;
+                      }
+                    }
+                  }
+                }
+
+                float chosen_dist = -1.0f;
+                int chosen_hits = 0;
+                int chosen_step = -1;
+  
+                auto pick_primary_echo = [](std::array<float, 30> &arr, int cnt) -> float {
+                  for (int i = 0; i < cnt - 1; i++) {
+                    for (int j = i + 1; j < cnt; j++) {
+                      if (arr.at(j) < arr.at(i)) {
+                        float tmp = arr.at(i);
+                        arr.at(i) = arr.at(j);
+                        arr.at(j) = tmp;
+                      }
+                    }
+                  }
+                  for (int i = 0; i < cnt - 1; i++) {
+                    if (fabsf(arr.at(i + 1) - arr.at(i)) <= 8.0f) {
+                      return (arr.at(i) + arr.at(i + 1)) / 2.0f;
+                    }
+                  }
+                  return arr.at(cnt / 2);
+                };
+      
+                if (near_cnt >= 2) {
+                  chosen_dist = pick_primary_echo(near_vals, near_cnt);
+                  chosen_hits = near_cnt;
+                  chosen_step = 0;
+                } else if (far_cnt > 0) {
+                  std::array<float, 30> tmp_far{};
+                  for (int i = 0; i < far_cnt; i++) tmp_far.at(i) = far_vals.at(i);
+                  chosen_dist = pick_primary_echo(tmp_far, far_cnt);
+                  chosen_hits = far_cnt;
+                  chosen_step = 6;
+                } else if (near_cnt == 1) {
+                  chosen_dist = near_vals.at(0);
+                  chosen_hits = 1;
+                  chosen_step = 0;
+                }
+
+                // Rohmatrix ins Debug-Log ausgeben (zur exakten Diagnose der Tank-Echos)
+                for (int r = 0; r < 5; r++) {
+                  ESP_LOGI("raw_matrix", "Run %d: [%.1f, %.1f, %.1f, %.1f, %.1f, %.1f, %.1f, %.1f, %.1f, %.1f]",
+                           r,
+                           raw_matrix.at(r).at(2), raw_matrix.at(r).at(3), raw_matrix.at(r).at(4),
+                           raw_matrix.at(r).at(5), raw_matrix.at(r).at(6), raw_matrix.at(r).at(7),
+                           raw_matrix.at(r).at(8), raw_matrix.at(r).at(9), raw_matrix.at(r).at(10),
+                           raw_matrix.at(r).at(11));
+                }
+  
+                ESP_LOGI("ultrasonic", "ISR-Messung: GPIO14_now=%d | RawTriggers=%d | Schritt=%d | Treffer=%d",
+                         digitalRead(14), raw_triggers, chosen_step, chosen_hits);
+      
+                if (chosen_dist > 0.0f) {
+                  float dist = chosen_dist + id(cfg_dist_trim_cm).state;
+                  float h_total = id(cfg_tank_height_cm).state;
+                  float offset = id(cfg_sensor_offset_cm).state;
+                  float max_oil = h_total - offset;
+                  float oil_h = std::max(0.0f, std::min(max_oil, h_total - dist));
+                  float pct = (oil_h / max_oil) * 100.0f;
+                  float liters = (pct / 100.0f) * id(cfg_tank_volume_l).state;
+  
+                  ESP_LOGI("oilfox", "Messung OK (Schritt %d, %d Treffer): Distanz=%.1f cm | Fuellstand=%.1f%% | Rest=%.0f L",
+                           chosen_step, chosen_hits, dist, pct, liters);
+      
+                  id(distance_cm).publish_state(dist);
+                  id(fill_level_pct).publish_state(pct);
+                  id(remaining_liters).publish_state(liters);
+      
+                  if (pct >= 90.0f) id(led_p1_bar1).turn_on(); else id(led_p1_bar1).turn_off();
+                  if (pct >= 70.0f) id(led_p2_bar2).turn_on(); else id(led_p2_bar2).turn_off();
+                  if (pct >= 50.0f) id(led_p3_bar3).turn_on(); else id(led_p3_bar3).turn_off();
+                  if (pct >= 30.0f) id(led_p4_bar4).turn_on(); else id(led_p4_bar4).turn_off();
+                  if (pct >= 10.0f) id(led_p5_bar5).turn_on(); else id(led_p5_bar5).turn_off();
+                  id(led_p6_alert).turn_off();
+  
+                  if (id(cloud_upload_enabled).state) {
+                    int batt_adc = isnan(id(battery_raw).state) ? 680 : (int)roundf((id(battery_raw).state / 5.04f) * 1024.0f);
+                    std::string payload = "{\"token\":\"";
+                    payload += id(cfg_oilfox_token).state;
+                    payload += "\",\"hwid\":\"${oilfox_factory_hwid}\",\"value\":";
+                    payload += std::to_string((double)dist);
+                    payload += ",\"battery\":";
+                    payload += std::to_string(batt_adc);
+                    payload += ",\"version\":\"${oilfox_sw_version}\",\"temperature\":";
+                    payload += std::to_string((double)temp);
+                    payload += ",\"serialNumber\":\"${oilfox_serial_number}\",\"measurements\":[";
+                    for (int r = 0; r < 5; r++) {
+                      if (r > 0) payload += ",";
+                      payload += "[";
+                      for (int c = 0; c < 12; c++) {
+                        if (c > 0) payload += ",";
+                        std::array<char, 16> val_buf{};
+                        snprintf(val_buf.data(), val_buf.size(), "%.1f", raw_matrix.at(r).at(c));
+                        payload += val_buf.data();
+                      }
+                      payload += "]";
+                    }
+                    payload += "]}";
+                    ESP_LOGI("oilfox", "Sende Cloud-Upload an %s...", id(cfg_oilfox_url).state.c_str());
+                    id(oilfox_http).post(id(cfg_oilfox_url).state.c_str(), payload, {{"Content-Type", "application/json"}});
+                  }
+                } else {
+                  ESP_LOGW("oilfox", "Kein gültiges Ultraschall-Echo empfangen!");
+                  id(led_p6_alert).turn_on();
+                }
+            - output.turn_off: ultrasonic_power
+            - delay: 2s
+            - if:
+                condition:
+                  and:
+                    - mqtt.connected:
+                    - switch.is_off: stay_awake
+                then:
+                  - script.execute: shutdown_sequence
+  
   - id: shutdown_sequence
     mode: single
     then:
