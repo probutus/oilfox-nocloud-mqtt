@@ -839,9 +839,20 @@ script:
                   }
                 }
               }
-              chosen_dist = all_vals.at(total_cnt / 2);
+              chosen_dist = all_vals.at(total_cnt / 4);
               chosen_hits = total_cnt;
+
             }
+          }
+
+          // Rohmatrix ins Debug-Log ausgeben (zur exakten Diagnose der Tank-Echos)
+          for (int r = 0; r < 5; r++) {
+            ESP_LOGI("raw_matrix", "Run %d: [%.1f, %.1f, %.1f, %.1f, %.1f, %.1f, %.1f, %.1f, %.1f, %.1f]",
+                     r,
+                     raw_matrix.at(r).at(2), raw_matrix.at(r).at(3), raw_matrix.at(r).at(4),
+                     raw_matrix.at(r).at(5), raw_matrix.at(r).at(6), raw_matrix.at(r).at(7),
+                     raw_matrix.at(r).at(8), raw_matrix.at(r).at(9), raw_matrix.at(r).at(10),
+                     raw_matrix.at(r).at(11));
           }
 
           ESP_LOGI("ultrasonic", "ISR-Messung: GPIO14_now=%d | RawTriggers=%d | Schritt=%d | Treffer=%d",
