@@ -14,6 +14,12 @@ substitutions:
   oilfox_sw_version: "176.OF_PROD"
   oilfox_useragent: "ESP8266HTTPClient"
 
+globals:
+  - id: hist_bins
+    type: std::array<float, 160>
+    restore_value: true
+    initial_value: 'std::array<float, 160>{}'
+
 preferences:
   flash_write_interval: 1s
 
@@ -647,6 +653,16 @@ button:
       sorting_group_id: grp_control
       sorting_weight: 40
 
+  - platform: template
+    name: "Mess-Gedächtnis zurücksetzen"
+    web_server:
+      sorting_group_id: grp_control
+      sorting_weight: 35
+    on_press:
+      - lambda: |-
+          id(hist_bins).fill(0.0f);
+          ESP_LOGI("oilfox", "Rohwert-Histogramm zurückgesetzt!");
+
 text_sensor:
   - platform: template
     name: "Backup: Original-EEPROM (4 KB)"
@@ -859,60 +875,93 @@ script:
                 ESP_LOGI("oilfox", "WiFi -> normaler Sleep-Modus");
                 WiFi.setSleepMode(WIFI_NONE_SLEEP);
 
-                // Auswertung: kürzester plausibler Cluster
-                std::array<float, 60> all_vals{};
-                int all_cnt = 0;
-                float max_plausible = id(cfg_tank_height_cm).state + 20.0f;
+                // Auswertung über zeitlich gewichtetes Rohwert-Histogramm (2-cm-Bins, 30..350 cm)
+                float max_plausible = id(cfg_tank_height_cm).state - 2.0f;
 
+                auto &hist = id(hist_bins);
+
+                // 1. Prüfen auf Betankung (mind. 7 neue Rohwerte deutlich kürzer als bisheriger bewerteter Peak)
+                int prev_best_bin = -1;
+                float prev_best_score = 0.0f;
+                for (int b = 2; b < 158; b++) {
+                  float window_w = 0.0f;
+                  for (int k = -2; k <= 2; k++) window_w += hist.at(b + k);
+                  float center_cm = 30.0f + b * 2.0f + 1.0f;
+                  float score = window_w / (1.0f + (center_cm / 45.0f));
+                  if (score > prev_best_score) {
+                    prev_best_score = score;
+                    prev_best_bin = b;
+                  }
+                }
+                float prev_peak_cm = (prev_best_bin >= 0) ? (30.0f + prev_best_bin * 2.0f + 1.0f) : -1.0f;
+
+                int shorter_hits = 0;
+                int valid_new_hits = 0;
                 for (int run = 0; run < 5; run++) {
                   for (int c = 0; c < 12; c++) {
                     double v = raw_matrix.at(run).at(c);
-                    if (v >= 40.0 && v <= max_plausible && all_cnt < 60) {
-                      all_vals.at(all_cnt++) = (float)v;
+                    if (v >= 52.0 && v <= max_plausible) {
+                      valid_new_hits++;
+                      if (prev_peak_cm > 0.0f && (prev_peak_cm - (float)v) > 15.0f) {
+                        shorter_hits++;
+                      }
                     }
                   }
                 }
 
-                float chosen_dist = -1.0f;
-                int chosen_hits = 0;
-                int chosen_step = 0;
+                // Bei echter Betankung (>= 7 deutlich kürzere Treffer) altes Gedächtnis sofort löschen
+                if (shorter_hits >= 7) {
+                  ESP_LOGI("oilfox", "Betankung erkannt (%d kürzere Treffer) -> setze Histogramm neu auf!", shorter_hits);
+                  hist.fill(0.0f);
+                } else if (valid_new_hits > 0) {
+                  // Historie sanft altern lassen (Decay = 0.85 pro Messung)
+                  for (int b = 0; b < 160; b++) {
+                    hist.at(b) *= 0.85f;
+                  }
+                }
 
-                if (all_cnt >= 2) {
-                  for (int i = 0; i < all_cnt - 1; i++) {
-                    for (int j = i + 1; j < all_cnt; j++) {
-                      if (all_vals.at(j) < all_vals.at(i)) {
-                        float tmp = all_vals.at(i);
-                        all_vals.at(i) = all_vals.at(j);
-                        all_vals.at(j) = tmp;
+                // 2. Neue Rohwerte mit weicher Nachbarschafts-Gewichtung einsortieren
+                for (int run = 0; run < 5; run++) {
+                  for (int c = 0; c < 12; c++) {
+                    double v = raw_matrix.at(run).at(c);
+                    if (v >= 55.0 && v <= max_plausible) {
+                      int bin = (int)(((float)v - 30.0f) / 2.0f);
+                      if (bin >= 0 && bin < 160) {
+                        // Kurze/mittlere Schritte (c <= 6) liefern das direkte Echo -> deutlich höher gewichten
+                        float w = (c <= 6) ? 1.8f : 0.6f;
+                        hist.at(bin) += w;
+                        if (bin > 0) hist.at(bin - 1) += w * 0.5f;
+                        if (bin < 159) hist.at(bin + 1) += w * 0.5f;
                       }
                     }
                   }
-                  float best_mean = 9999.0f;
-                  int best_size = 0;
-                  for (int i = 0; i < all_cnt; i++) {
-                    int size = 1;
-                    float sum = all_vals.at(i);
-                    for (int j = i + 1; j < all_cnt; j++) {
-                      if (all_vals.at(j) - all_vals.at(i) <= 12.0f) {
-                        size++;
-                        sum += all_vals.at(j);
-                      } else break;
-                    }
-                    if (size >= 2) {
-                      float mean = sum / size;
-                      if (mean < best_mean) {
-                        best_mean = mean;
-                        best_size = size;
+                }
+
+                // 3. Stärkstes gewichtetes 5-Bin-Fenster (10 cm Breite) mit Schwerpunkt-Interpolation suchen
+                float chosen_dist = -1.0f;
+                int chosen_hits = valid_new_hits;
+                int chosen_step = 0;
+                float best_score = 0.0f;
+
+                for (int b = 2; b < 158; b++) {
+                  float window_w = 0.0f;
+                  for (int k = -2; k <= 2; k++) {
+                    window_w += hist.at(b + k);
+                  }
+                  if (window_w > 0.5f) {
+                    float center_cm = 30.0f + b * 2.0f + 1.0f;
+                    // Kräftiger Malus für große Distanzen unterdrückt 2x-Doppel-Echos zuverlässig
+                    float score = window_w / (1.0f + (center_cm / 45.0f));
+                    if (score > best_score) {
+                      best_score = score;
+                      float weighted_sum = 0.0f;
+                      for (int k = -2; k <= 2; k++) {
+                        float bin_cm = 30.0f + (b + k) * 2.0f + 1.0f;
+                        weighted_sum += hist.at(b + k) * bin_cm;
                       }
+                      chosen_dist = weighted_sum / window_w;
                     }
                   }
-                  if (best_size >= 2) {
-                    chosen_dist = best_mean;
-                    chosen_hits = best_size;
-                  }
-                } else if (all_cnt == 1) {
-                  chosen_dist = all_vals.at(0);
-                  chosen_hits = 1;
                 }
 
                 // Rohmatrix ausgeben (12 Werte)
